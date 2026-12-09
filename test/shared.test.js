@@ -29,6 +29,15 @@ describe('failure events are recorded in D1', () => {
     expect(state.writes[0][0].a.slice(1)).toEqual(['dial', JSON.stringify({ host: 'kws1.web.telegram.org', ok: false, why: 'timeout', ms: 7500 })]);
     expect(state.writes[0][1].sql).toContain('delete from ev');
   });
+  it('records a lane that drops within 15 s even with a normal close code, but not a long-lived one', () => {
+    const { db, state } = fakeD1([]);
+    const log = I.mkCfg({ SECRET, BOOT, PANEL_PATH: 'panel-7k', PANEL_DB: db }).log;
+    log('lane_close', { sid: 1, code: 1000, ms: 60000, up: 1, dn: 2 });
+    expect(state.writes).toHaveLength(0);
+    log('lane_close', { sid: 1, code: 1000, ms: 800, up: 3, dn: 4, dc: 2, media: true });
+    expect(evSql(state)).toHaveLength(1);
+    expect(state.writes[0][0].a[1]).toBe('lane_close'); expect(JSON.parse(state.writes[0][0].a[2])).toMatchObject({ ms: 800, up: 3, dn: 4, dc: 2, media: true });
+  });
   it('does nothing without D1', () => {
     const log = I.mkCfg({ SECRET, BOOT, PANEL_PATH: 'panel-7k' }).log;
     expect(() => log('dial_fail', { dc: 1 })).not.toThrow();

@@ -25,9 +25,12 @@ function shareKick() {
 }
 // Failure events worth keeping for the panel: codes, byte counts and timings only. Kept 6 hours, best effort.
 const EV_KEEP = new Set(['dial_fail', 'credit_exceeded', 'upstream_closed', 'session_denied', 'lane_close']);
+let lastShort = 0;
 const record = (db, ev, f) => {
-  if (!db) return; const keep = ev === 'dial' ? !!f && f.ok === false : EV_KEEP.has(ev) && !(ev === 'lane_close' && f && f.code === 1000);
-  if (!keep) return;
+  if (!db) return;
+  const short = ev === 'lane_close' && f && f.ms < 15000; // a lane that drops within 15 s of opening: the usual shape of 'connects but Telegram stays offline'
+  const keep = ev === 'dial' ? !!f && f.ok === false : EV_KEEP.has(ev) && (short || !(ev === 'lane_close' && f && f.code === 1000));
+  if (!keep) return; if (short && Date.now() - lastShort < 2000) return; if (short) lastShort = Date.now(); // at most one short-close row per isolate every 2 s
   const now = Date.now(), p = db.batch([db.prepare('insert into ev(ts, ev, data) values(?, ?, ?)').bind(now, ev, JSON.stringify(f || {})), db.prepare('delete from ev where ts < ?').bind(now - 6 * 3600000)]).catch(() => {});
   if (CTX) CTX.waitUntil(p);
 };
@@ -138,7 +141,7 @@ const mkSession = ({ secret, sid, onClose, lease, opt = CFG, log = () => {} }) =
   const grant = (n) => { if (closed || cur?.closed) return; const st = cur; if (!st || st.closed) throw Error(); st.out = Math.min(0xffffffff, st.out + n); wake(st); };
   const stop = (st) => { st.closed = true; st.pItems = 0; wake(st); st.proxy.close(); };
   const end = (notify) => { if (closed || cur?.closed) return; const st = cur; if (!st) throw Error(); stop(st); if (notify) send(3).then(() => close(), () => close()); else close(); };
-  const close = (code = 1000, reason = '') => { if (closed) return; closed = true; log('lane_close', { sid, code }); STATS.live.delete(live); shareKick(); live = null; if (cur) stop(cur); cur = null; try { sock?.close(code, reason); } catch {} onClose?.(); onClose = null; }; return { attach, close }; };
+  const close = (code = 1000, reason = '') => { if (closed) return; closed = true; log('lane_close', { sid, code, ms: live ? Date.now() - live.since : 0, up: live ? live.up : 0, dn: live ? live.dn : 0, dc: live ? live.dc : 0, media: live ? live.media : false }); STATS.live.delete(live); shareKick(); live = null; if (cur) stop(cur); cur = null; try { sock?.close(code, reason); } catch {} onClose?.(); onClose = null; }; return { attach, close }; };
 function mkPage(host, boot, ttlMs) { const nonce = b64(rand(18));
   const body = `<script nonce="__NONCE__">
 (()=>{'use strict'; const origin=__ORIGIN__,boot=__BOOTSTRAP__,ttl=__SESS_TTL_MS__;
@@ -303,7 +306,7 @@ footer{color:#5b6472;font-size:12px;margin-top:28px;border-top:1px solid #1f2735
     const box = $('evs'); box.textContent = '';
     if (!d.recent) { box.textContent = '未启用记录（没有配置 D1）'; } else if (!d.recent.length) { box.textContent = '最近 6 小时没有失败事件'; } else {
       for (const e of d.recent.slice(0, 12)) { const line = document.createElement('div'); line.className = 'evline'; const dt = new Date(e.t); const hh = n => String(n).padStart(2, '0');
-        const detail = e.ev === 'dial' ? (e.host || '') + '：' + (WHY[e.why] || e.why || '未知') + (e.ms ? '，等了 ' + e.ms + ' 毫秒' : '') : e.ev === 'dial_fail' ? '机房 DC' + e.dc + (e.media ? '（媒体）' : '') : e.ev === 'credit_exceeded' ? '单次 ' + e.n + ' 字节' : e.ev === 'lane_close' ? '关闭码 ' + e.code + ({ 1006: '（连接意外中断）', 1008: '（数据不合规或超出限制）', 1009: '（数据过大）', 1011: '（程序内部出错）', 1013: '（服务端繁忙，稍后重试）' }[e.code] || '') : '';
+        const detail = e.ev === 'dial' ? (e.host || '') + '：' + (WHY[e.why] || e.why || '未知') + (e.ms ? '，等了 ' + e.ms + ' 毫秒' : '') : e.ev === 'dial_fail' ? '机房 DC' + e.dc + (e.media ? '（媒体）' : '') : e.ev === 'credit_exceeded' ? '单次 ' + e.n + ' 字节' : e.ev === 'lane_close' ? (e.ms !== undefined && e.ms < 15000 ? '机房 DC' + e.dc + (e.media ? '（媒体）' : '') + '，建立后 ' + (e.ms / 1000).toFixed(1) + ' 秒就断开，收到 ' + e.up + ' 字节、发回 ' + e.dn + ' 字节，' : '') + '关闭码 ' + e.code + ({ 1006: '（连接意外中断）', 1008: '（数据不合规或超出限制）', 1009: '（数据过大）', 1011: '（程序内部出错）', 1013: '（服务端繁忙，稍后重试）' }[e.code] || '') : '';
         line.textContent = hh(dt.getHours()) + ':' + hh(dt.getMinutes()) + ':' + hh(dt.getSeconds()) + '  ' + (EV[e.ev] || e.ev) + (detail ? '  ' + detail : ''); box.appendChild(line); } }
     const dl = $('events'); dl.textContent = '';
     for (const [k, v] of Object.entries(d.events).sort((a, b) => b[1] - a[1])) { if (k === 'http_101') continue; const box = document.createElement('div'); const dt = document.createElement('dt'); dt.textContent = LABEL[k] || k; const dd = document.createElement('dd'); dd.textContent = v; box.append(dt, dd); dl.appendChild(box); }
