@@ -57,15 +57,22 @@ npx wrangler deploy
 | `CF_ANALYTICS_TOKEN` | Secret | 否 | Cloudflare API Token，权限只需 `Account Analytics Read`。设置后面板才有「全站统计」 |
 | `CF_ACCOUNT_ID` | 明文 | 否 | Account ID，与上一项配套 |
 | `PANEL_SCRIPT` | 明文 | 否 | Worker 名称，统计查询按它过滤，与上一项配套 |
+| `PANEL_DB` | D1 | 否 | 一个 D1 数据库，用来汇总各个运行实例的当前连接。不设置时「当前连接」只统计当前运行实例 |
 
 路径下的几个地址：
 
 - `GET <面板路径>`：页面本身。响应带 CSP（脚本使用一次性 nonce）、`no-store`、禁止被嵌入框架、`noindex`。
-- `GET <面板路径>/stats`：当前运行实例的计数。Cloudflare 在多个机房各有一个运行实例，这里只是回应本次访问的那一个，数值偏小或归零属于正常现象。
+- `GET <面板路径>/stats`：当前连接、流量和事件计数。设置了 `PANEL_DB` 时，是最近 90 秒内有活动的各个运行实例的合计；每个运行实例在有连接打开时每 20 秒把自己的一份快照写入 D1。未设置时只统计回应本次访问的那一个运行实例，数值偏小或归零属于正常现象。
 - `POST <面板路径>/selftest`：从本实例向 Telegram 发起一次真实的 `req_pq_multi` 握手，验证「Worker → Telegram」是否通畅。两次调用至少间隔 3 秒，只接受 POST。
 - `GET <面板路径>/account`：Cloudflare 的全站统计，约延迟 1–2 分钟，结果缓存 20 秒。
 
 统计用的 Token 只能读分析数据，用它读取或修改 Worker 代码、配置的请求都会被 Cloudflare 拒绝。请使用难以猜到的路径，知道路径的任何人都能看到这些统计数字。
+
+使用 `PANEL_DB` 需要先建库建表，D1 免费额度足够（每天 10 万行写入、500 万行读取）：
+
+```sql
+create table if not exists live (iid text primary key, updated integer not null, stats text not null)
+```
 
 **改页面脚本后请用真实浏览器打开一次。** 单测在 Node 里只执行页面函数，不会解析页面内嵌的脚本。页面源码写在一段模板字符串里，其中的反斜杠会被吞掉，例如正则 `/\/+$/` 到了浏览器就变成 `/ /+$/`，整段脚本随之语法错误，页面只剩「加载中…」，而所有接口测试仍然全部通过。仓库里有一条测试会把内嵌脚本交给 `new Function` 解析，但布局、柱子高度这类问题仍只有截图能发现。
 

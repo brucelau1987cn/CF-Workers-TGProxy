@@ -1,11 +1,45 @@
 const VERSION = '1.2.0';
 const CFG = { dnPack: 32 * 1024, upPack: 20 * 1024, dnMs: 1, bootTtl: 120, sessTtl: 300, upInflight: 16 * 1024 * 1024 };
-export default { fetch: async (req, env) => { const res = await route(req, env); note('http_' + res.status); return res; } };
+export default { fetch: async (req, env, ctx) => { ENV = env; CTX = ctx; const res = await route(req, env); note('http_' + res.status); return res; } };
 const txt = new TextEncoder(), dec = new TextDecoder(), nil = new Uint8Array(0), badHead = new Set(['HEAD', 'POST', 'GET ', 'OPTI']);
 const CRYPTO = globalThis.crypto, macKeys = new Map(), leases = new Map(); let inflight = 0;
 // Per-isolate counters for the optional status panel (see PANEL_PATH). Aggregate numbers only: never tokens or addresses.
 const STATS = { since: 0, last: 0, up: 0, dn: 0, events: {}, live: new Set() };
 const note = (ev, n = 1) => { if (!STATS.since) STATS.since = Date.now(); STATS.events[ev] = (STATS.events[ev] || 0) + n; STATS.last = Date.now(); };
+// Cross-isolate sharing of the live counters, through D1 (binding PANEL_DB, optional). One row per isolate, rewritten
+// while lanes are open; the panel merges every row refreshed within SHARE_STALE_MS. Aggregate numbers only.
+const SHARE_MS = 20000, SHARE_STALE_MS = 90000, SHARE_KEEP_MS = 5 * 60000;
+let ENV = null, CTX = null, shareTimer = 0, shareLast = 0;
+let IID = ''; const iid = () => IID || (IID = crypto.randomUUID()); // no randomness at global scope in workerd
+async function shareFlush(force) {
+  const db = ENV && ENV.PANEL_DB; if (!db) return;
+  const now = Date.now(); if (!force && now - shareLast < 5000) return; shareLast = now;
+  const snap = statsJson(); delete snap.ok; delete snap.version;
+  try { await db.batch([db.prepare('insert into live(iid, updated, stats) values(?, ?, ?) on conflict(iid) do update set updated=excluded.updated, stats=excluded.stats').bind(iid(), now, JSON.stringify(snap)), db.prepare('delete from live where updated < ?').bind(now - SHARE_KEEP_MS)]); } catch {}
+}
+function shareKick() {
+  if (!(ENV && ENV.PANEL_DB)) return;
+  if (CTX) CTX.waitUntil(shareFlush(true)); else shareFlush(true);
+  if (shareTimer) return;
+  shareTimer = setInterval(() => { const p = STATS.live.size ? shareFlush() : (clearInterval(shareTimer), shareTimer = 0, shareFlush(true)); if (CTX) CTX.waitUntil(p); }, SHARE_MS);
+}
+async function sharedStats(cfg) {
+  const local = statsJson();
+  if (!(cfg.d1 && cfg.panel)) return { ...local, shared: 'off' };
+  try {
+    let sessions = local.active.sessions, lanesN = local.active.lanes, inflight = local.active.inflight, up = local.traffic.up, dn = local.traffic.dn, since = local.since, last = local.last, n = 1;
+    const events = { ...local.events }, lanes = local.lanes.map(l => ({ ...l, i: 1 }));
+    const rs = await cfg.d1.prepare('select iid, updated, stats from live where updated >= ? order by updated desc').bind(Date.now() - SHARE_STALE_MS).all();
+    for (const r of rs.results || []) {
+      if (r.iid === iid()) continue; let x; try { x = JSON.parse(r.stats); } catch { continue; } n++;
+      sessions += (x.active && x.active.sessions) || 0; lanesN += (x.active && x.active.lanes) || 0; inflight += (x.active && x.active.inflight) || 0; up += (x.traffic && x.traffic.up) || 0; dn += (x.traffic && x.traffic.dn) || 0;
+      if (x.since && (!since || x.since < since)) since = x.since; if (x.last > last) last = x.last;
+      for (const [k, v] of Object.entries(x.events || {})) events[k] = (events[k] || 0) + v;
+      for (const l of x.lanes || []) lanes.push({ ...l, i: n, ageMs: l.ageMs + (Date.now() - r.updated) });
+    }
+    return { ...local, shared: 'on', instances: n, since, last, active: { sessions, lanes: lanesN, inflight }, traffic: { up, dn }, events, lanes };
+  } catch { return { ...local, shared: 'error' }; }
+}
 const reply = (body = null, status = 404) => new Response(body, { status });
 function u8(v) { if (v instanceof Uint8Array && v.constructor === Uint8Array) return v; if (v instanceof ArrayBuffer) return new Uint8Array(v); if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength); throw TypeError(); }
 const dup = v => u8(v).slice();
@@ -42,7 +76,7 @@ const protos = req => (req.headers.get('Sec-WebSocket-Protocol') ?? '').split(',
 const mkLog = on => on ? (ev, f = {}) => console.log(JSON.stringify({ ev, t: new Date().toISOString(), ...f })) : () => {};
 const num = (v, min, max, dflt) => { const s = String(v ?? '').trim(), n = Number(s); return s === '' || !Number.isFinite(n) || n < min || n > max ? dflt : Math.floor(n); };
 const flag = v => /^(?:1|true|yes|on)$/i.test(String(v ?? '').trim());
-const mkCfg = env => { const secret = String(env.SECRET || '').trim(), boot = String(env.BOOT || '').trim(); if (!secret) throw Error(); if (!boot) throw Error(); return { secret, key: getKey(secret), boot, panel: panelPath(env.PANEL_PATH), acct: env.CF_ANALYTICS_TOKEN && env.CF_ACCOUNT_ID && env.PANEL_SCRIPT ? { token: String(env.CF_ANALYTICS_TOKEN).trim(), account: String(env.CF_ACCOUNT_ID).trim(), script: String(env.PANEL_SCRIPT).trim() } : null, log: (on => (ev, f) => { note(ev); on(ev, f); })(mkLog(flag(env.DEBUG))), opt: { dnPack: num(env.DN_PACK, 1024, 1048576, CFG.dnPack), upPack: num(env.UP_PACK, 1024, 1048576, CFG.upPack), dnMs: num(env.DN_MS, 0, 1000, CFG.dnMs), bootTtl: num(env.BOOT_TTL, 10, 3600, CFG.bootTtl), sessTtl: num(env.SESSION_TTL, 30, 604800, CFG.sessTtl), upInflight: num(env.UP_INFLIGHT, 65536, 67108864, CFG.upInflight) }, }; };
+const mkCfg = env => { const secret = String(env.SECRET || '').trim(), boot = String(env.BOOT || '').trim(); if (!secret) throw Error(); if (!boot) throw Error(); return { secret, key: getKey(secret), boot, panel: panelPath(env.PANEL_PATH), d1: env.PANEL_DB || null, acct: env.CF_ANALYTICS_TOKEN && env.CF_ACCOUNT_ID && env.PANEL_SCRIPT ? { token: String(env.CF_ANALYTICS_TOKEN).trim(), account: String(env.CF_ACCOUNT_ID).trim(), script: String(env.PANEL_SCRIPT).trim() } : null, log: (on => (ev, f) => { note(ev); on(ev, f); })(mkLog(flag(env.DEBUG))), opt: { dnPack: num(env.DN_PACK, 1024, 1048576, CFG.dnPack), upPack: num(env.UP_PACK, 1024, 1048576, CFG.upPack), dnMs: num(env.DN_MS, 0, 1000, CFG.dnMs), bootTtl: num(env.BOOT_TTL, 10, 3600, CFG.bootTtl), sessTtl: num(env.SESSION_TTL, 30, 604800, CFG.sessTtl), upInflight: num(env.UP_INFLIGHT, 65536, 67108864, CFG.upInflight) }, }; };
 const readSmall = async (req, max) => { const len = Number(req.headers.get('Content-Length')); if (Number.isFinite(len) && len > max) return null; const reader = req.body?.getReader?.(); if (!reader) { const b = new Uint8Array(await req.arrayBuffer()); return b.byteLength > max ? null : b; } const parts = []; let n = 0; for (;;) { const { done, value } = await reader.read(); if (done) break; const b = u8(value); n += b.byteLength; if (n > max) { reader.cancel().catch(() => {}); return null; } parts.push(b); } return cat(...parts); };
 async function mkCap(secret, host) { const key = macKey( getKey(secret, true), `bridge:${String(secret).trim().toLowerCase()}`, ); const sig = await sign( key, txt.encode(`tdesktop-web-proxy-bridge-v1\n${hostOf(host)}`), ); return b64(sig); }
 async function bridge(url, secret) { if (url.pathname !== '/' || url.search.length !== 51) return null; const cand = url.search.slice(8); if (url.search !== `?bridge=${cand}` || !/^[A-Za-z0-9_-]{43}$/.test(cand)) return null; const host = hostOf(url.hostname); const want = await mkCap(secret, host); if (cand.length !== want.length) return null; let diff = 0; for (let i = 0; i < want.length; i++) diff |= cand.charCodeAt(i) ^ want.charCodeAt(i); return diff === 0 ? host : null; }
@@ -81,7 +115,7 @@ const mkStream = ({ secret, emit, onClose, opt = CFG, log = () => {}, stat = nul
   const pump = async () => { while (!closed) { const b = await peer.readPack(); if (closed) return; if (!b) { log('upstream_closed', {}); return close(); } const plain = await kIn.crypt(b); if (closed) return; const raw = await cOut.crypt(plain); if (closed) return; await emit(raw); STATS.dn += b.byteLength; if (stat) stat.dn += b.byteLength; } };
   const close = () => { if (closed) return; closed = true; ac.abort(); try { peer?.close(); } catch {} for (const job of uq) job.bytes = null; uq.clear(); hdr = nil; pkt?.clear(); cIn = cOut = kIn = kOut = peer = null; try { onClose(); } catch {} }; return { push, close }; };
 const mkSession = ({ secret, sid, onClose, lease, opt = CFG, log = () => {} }) => { let sock = null, closed = false, tx = Promise.resolve(), cur = null, live = null;
-  const attach = (ws) => { if (sock || closed) throw Error(); sock = ws; ws.accept({ allowHalfOpen: true }); ws.binaryType = 'arraybuffer'; live = { sid, since: Date.now(), up: 0, dn: 0, dc: 0, media: false }; STATS.live.add(live); log('lane_open', { sid }); ws.addEventListener('message', e => { if (closed) return; try { onData(e.data); } catch { close(1008); } }); ws.addEventListener('close', () => close()); ws.addEventListener('error', () => close()); };
+  const attach = (ws) => { if (sock || closed) throw Error(); sock = ws; ws.accept({ allowHalfOpen: true }); ws.binaryType = 'arraybuffer'; live = { sid, since: Date.now(), up: 0, dn: 0, dc: 0, media: false }; STATS.live.add(live); shareKick(); log('lane_open', { sid }); ws.addEventListener('message', e => { if (closed) return; try { onData(e.data); } catch { close(1008); } }); ws.addEventListener('close', () => close()); ws.addEventListener('error', () => close()); };
   const onData = (v) => { if (closed) return; if (lease?.deleted) { return close(1000); } if (typeof v === 'string') throw Error(); const b = v instanceof Uint8Array ? v : new Uint8Array(v); if (!b.byteLength || b.byteLength > 2 * 1024 * 1024) { throw Error(); } for (const frame of frames(b)) { if (closed) return; const delta = check(frame); if (frame.sid !== sid) throw Error(); if (!cur && frame.type !== 1) throw Error(); if (frame.type !== 1 && cur?.closed) continue; if (frame.type === 1) open(); else if (frame.type === 2) write(frame.payload); else if (frame.type === 4) grant(delta); else if (frame.type === 3) end(false); else throw Error(); } };
   const send = (type, data = nil) => { const out = enc(type, sid, data); const st = type === 2 || type === 4 ? cur : null; tx = tx.then(() => { if (closed) throw Error(); if ((type === 2 || type === 4) && (!st || st.closed)) return; sock.send(out); }); return tx; };
   const open = () => { if (closed) return; if (cur) throw Error(); const st = { in: 4 * 1024 * 1024, out: 4 * 1024 * 1024, wake: null, closed: false, proxy: null, pItems: 0, }; st.proxy = mkStream({ secret, opt, log, stat: live, emit: b => emitDn(st, b), onClose: () => { if (!closed && !st.closed) end(true); }, }); cur = st; };
@@ -91,7 +125,7 @@ const mkSession = ({ secret, sid, onClose, lease, opt = CFG, log = () => {} }) =
   const grant = (n) => { if (closed || cur?.closed) return; const st = cur; if (!st || st.closed) throw Error(); st.out = Math.min(0xffffffff, st.out + n); wake(st); };
   const stop = (st) => { st.closed = true; st.pItems = 0; wake(st); st.proxy.close(); };
   const end = (notify) => { if (closed || cur?.closed) return; const st = cur; if (!st) throw Error(); stop(st); if (notify) send(3).then(() => close(), () => close()); else close(); };
-  const close = (code = 1000, reason = '') => { if (closed) return; closed = true; log('lane_close', { sid, code }); STATS.live.delete(live); live = null; if (cur) stop(cur); cur = null; try { sock?.close(code, reason); } catch {} onClose?.(); onClose = null; }; return { attach, close }; };
+  const close = (code = 1000, reason = '') => { if (closed) return; closed = true; log('lane_close', { sid, code }); STATS.live.delete(live); shareKick(); live = null; if (cur) stop(cur); cur = null; try { sock?.close(code, reason); } catch {} onClose?.(); onClose = null; }; return { attach, close }; };
 function mkPage(host, boot, ttlMs) { const nonce = b64(rand(18));
   const body = `<script nonce="__NONCE__">
 (()=>{'use strict'; const origin=__ORIGIN__,boot=__BOOTSTRAP__,ttl=__SESS_TTL_MS__;
@@ -196,7 +230,7 @@ async function panelRoute(req, cfg) {
     const nonce = b64(rand(18));
     return new Response(mkPanel().replaceAll('__NONCE__', nonce), { headers: { ...hdr, 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` } });
   }
-  if (path === `${base}/stats`) return json(statsJson());
+  if (path === `${base}/stats`) return json(await sharedStats(cfg));
   if (path === `${base}/account`) return json(await accountStats(cfg.acct));
   return json(await selfTest({ opt: cfg.opt }));
 }
@@ -217,18 +251,18 @@ footer{color:#5b6472;font-size:12px;margin-top:28px;border-top:1px solid #1f2735
 </style></head><body><main>
 <h1>TGProxy 状态面板<span class="ver" id="ver"></span></h1><div class="sub" id="sub">加载中…</div>
 <div class="cards">
-<div class="card"><b id="st">–</b><small>本实例状态</small></div>
+<div class="card"><b id="st">–</b><small>服务状态</small></div>
 <div class="card"><b id="se">–</b><small>活跃会话</small></div>
 <div class="card"><b id="la">–</b><small>活跃连接</small></div>
 <div class="card"><b id="tr">–</b><small>累计流量（上行 / 下行）</small></div>
 <div class="card"><b id="fl">–</b><small>等待发往 Telegram 的数据</small></div>
-<div class="card"><b id="rq">–</b><small>本实例处理过的请求</small></div>
+<div class="card"><b id="rq">–</b><small>处理过的请求</small></div>
 </div>
-<h2>当前连接</h2><div class="scroll"><table><thead><tr><th>编号</th><th>Telegram 机房</th><th>类型</th><th>上行</th><th>下行</th><th>已持续</th></tr></thead><tbody id="rows"></tbody></table></div><p class="empty" id="none">当前没有活动连接</p>
+<h2>当前连接</h2><div class="scroll"><table><thead><tr><th>实例</th><th>Telegram 机房</th><th>类型</th><th>上行</th><th>下行</th><th>已持续</th></tr></thead><tbody id="rows"></tbody></table></div><p class="empty" id="none">当前没有活动连接</p>
 <h2>线路自检</h2><p class="hint">从本实例向 Telegram 发起一次真实的握手请求，验证「Worker → Telegram」这一段是否通畅。打开页面时自动执行一次。</p><button id="test" type="button">重新自检</button><pre id="out">等待自检…</pre>
-<h2>全站统计</h2><p class="hint">来自 Cloudflare 的全站汇总，约延迟 1–2 分钟刷新。上面的「当前连接」和「累计流量」只统计单个运行实例，要看整体用量请看这一段。</p><div id="acct" class="hint">加载中…</div>
-<h2>事件计数</h2><p class="hint">单个运行实例内的事件次数，经常归零属于正常现象。</p><dl id="events"></dl>
-<footer><div>数据每 5 秒刷新一次，统计自本实例启动开始。</div><div>Cloudflare 在多个机房各有一个运行实例，这里显示的是回应你本次访问的那个实例，不是全站汇总；数字偏小或经常归零属于正常现象。</div></footer>
+<h2>全站统计</h2><p class="hint">来自 Cloudflare 的全站汇总，约延迟 1–2 分钟刷新。上面的「当前连接」和「累计流量」只汇总最近有活动的运行实例，要看整体用量请看这一段。</p><div id="acct" class="hint">加载中…</div>
+<h2>事件计数</h2><p class="hint">最近有活动的运行实例的事件次数，完全没有流量时归零属于正常现象。</p><dl id="events"></dl>
+<footer><div>数据每 5 秒刷新一次。</div><div>Cloudflare 在多个机房各有一个运行实例。「当前连接」和「累计流量」汇总的是最近 90 秒内有活动的那些实例，一个实例停止活动 90 秒后它的数字就不再计入，所以流量会回落、完全没有流量时显示 0，都属于正常现象。</div></footer>
 </main>
 <script nonce="__NONCE__">
 (() => {
@@ -243,12 +277,12 @@ footer{color:#5b6472;font-size:12px;margin-top:28px;border-top:1px solid #1f2735
   }
   function render(d) {
     if (!d.ok) throw Error();
-    $('ver').textContent = 'v' + d.version; $('sub').textContent = (d.since ? '本实例处理请求已持续 ' + dur(Date.now() - d.since) : '本实例刚启动，还没有代理流量') + ' · 最近活动 ' + ago(d.last);
+    $('ver').textContent = 'v' + d.version; $('sub').textContent = (d.shared === 'on' ? '汇总自最近 90 秒内有活动的 ' + d.instances + ' 个运行实例' : d.shared === 'error' ? '跨实例汇总暂不可用，以下只统计当前运行实例' : '只统计当前运行实例') + ' · 最近活动 ' + ago(d.last);
     $('st').textContent = '正常'; $('st').className = 'ok'; $('se').textContent = d.active.sessions; $('la').textContent = d.active.lanes;
     $('tr').textContent = kb(d.traffic.up) + ' / ' + kb(d.traffic.dn); $('fl').textContent = kb(d.active.inflight);
     const total = Object.entries(d.events).filter(([k]) => k.startsWith('http_')).reduce((s, [, n]) => s + n, 0); $('rq').textContent = total;
     const rows = $('rows'); rows.textContent = '';
-    d.lanes.forEach((l, i) => { const tr = document.createElement('tr'); cell(tr, i + 1); cell(tr, l.dc ? 'DC' + l.dc : '识别中'); cell(tr, l.media ? '媒体' : '普通'); cell(tr, kb(l.up)); cell(tr, kb(l.dn)); cell(tr, dur(l.ageMs)); rows.appendChild(tr); });
+    d.lanes.forEach((l, i) => { const tr = document.createElement('tr'); cell(tr, '#' + (l.i || 1)); cell(tr, l.dc ? 'DC' + l.dc : '识别中'); cell(tr, l.media ? '媒体' : '普通'); cell(tr, kb(l.up)); cell(tr, kb(l.dn)); cell(tr, dur(l.ageMs)); rows.appendChild(tr); });
     $('none').textContent = d.active.lanes ? '' : '当前没有活动连接';
     const dl = $('events'); dl.textContent = '';
     for (const [k, v] of Object.entries(d.events).sort((a, b) => b[1] - a[1])) { if (k === 'http_101') continue; const box = document.createElement('div'); const dt = document.createElement('dt'); dt.textContent = LABEL[k] || k; const dd = document.createElement('dd'); dd.textContent = v; box.append(dt, dd); dl.appendChild(box); }
@@ -310,4 +344,4 @@ const route = async (req, env) => {
   const sess = mkSession({ secret: cfg.key, sid, lease, opt: cfg.opt, log: cfg.log, onClose: () => lease.active.delete(sid) }); const { 0: client, 1: server } = new WebSocketPair();
   try { sess.attach(server); } catch { sess.close(); return reply(null, 409); }
   return new Response(null, { status: 101, webSocket: client, headers: { 'Sec-WebSocket-Protocol': proto, 'Sec-WebSocket-Extensions': '', }, }); };
-export const _internals = { enc, getFrame, frames, check, headOf, mkHead, getKey, hostOf, mkCap, mkCtr, step, cipher, mkPkt, mkToken, mkBoot, mkSess, verify, hello, mkCfg, readSmall, mkPage, bridge, hosts, u8, cat, un64, mkWire, panelPath, statsJson, selfTest, mkPanel, accountStats, acctCache };
+export const _internals = { enc, getFrame, frames, check, headOf, mkHead, getKey, hostOf, mkCap, mkCtr, step, cipher, mkPkt, mkToken, mkBoot, mkSess, verify, hello, mkCfg, readSmall, mkPage, bridge, hosts, u8, cat, un64, mkWire, panelPath, statsJson, selfTest, mkPanel, accountStats, acctCache, sharedStats, shareFlush };

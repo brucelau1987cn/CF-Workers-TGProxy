@@ -31,3 +31,7 @@ workers_dev = true
 # 面板全站统计还需要两个绑定（均为可选）：
 #   npx wrangler secret put CF_ANALYTICS_TOKEN   # 只读 API Token，权限仅需 Account Analytics Read
 #   CF_ACCOUNT_ID = "你的 Account ID"            # 加到上面 [vars]
+# [[d1_databases]]                              # 面板汇总各运行实例的当前连接（可选）
+# binding = "PANEL_DB"
+# database_name = "你的 D1 库名"
+# database_id = "你的 D1 库 ID"                  # 库里需有 README「状态面板」给出的 live 表
