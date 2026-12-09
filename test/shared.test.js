@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import worker, { _internals as I } from '../telegram_webproxy.js';
 
 // Minimal D1 stand-in: records what the worker writes and serves back whatever rows it is given.
@@ -7,12 +7,33 @@ function fakeD1(rows) {
   const state = { writes: [] };
   const db = {
     prepare: sql => ({ sql, bind: (...a) => ({ sql, a, all: async () => ({ results: rows.filter(r => r.updated >= a[0]) }), run: async () => ({}) }) }),
-    batch: async st => { state.writes.push(st.map(x => ({ sql: x.sql, a: x.a }))); return []; },
+    batch: async st => { const w = st.filter(x => !x.sql.startsWith('select')).map(x => ({ sql: x.sql, a: x.a })); if (w.length) state.writes.push(w); return st.map(x => ({ results: x.sql.startsWith('select iid') ? rows.filter(r => r.updated >= x.a[0]) : [] })); },
   };
   return { db, state };
 }
 const snap = (lanes, extra = {}) => JSON.stringify({ since: 1000, last: 5000, active: { sessions: 1, lanes: lanes.length, inflight: 3 }, traffic: { up: 100, dn: 200 }, events: { lane_open: 4 }, lanes, ...extra });
 const row = (iid, age, stats) => ({ iid, updated: Date.now() - age, stats });
+
+describe('failure events are recorded in D1', () => {
+  let saved = {};
+  beforeEach(() => { saved = { since: I.statsJson().since, last: I.statsJson().last }; }); // logging mutates module-level counters that other tests assert on exactly
+  afterEach(() => I.resetStats(saved));
+  const evSql = state => state.writes.map(w => w[0].sql).filter(x => x.startsWith('insert into ev'));
+  it('keeps failures only: not successful dials, not normal closes', () => {
+    const { db, state } = fakeD1([]);
+    const log = I.mkCfg({ SECRET, BOOT, PANEL_PATH: 'panel-7k', PANEL_DB: db }).log;
+    log('dial', { host: 'kws1.web.telegram.org', ok: true, ms: 900 }); log('lane_close', { sid: 1, code: 1000 }); log('session_create', {});
+    expect(state.writes).toHaveLength(0);
+    log('dial', { host: 'kws1.web.telegram.org', ok: false, why: 'timeout', ms: 7500 }); log('lane_close', { sid: 1, code: 1008 }); log('dial_fail', { dc: 2, media: true });
+    expect(evSql(state)).toHaveLength(3);
+    expect(state.writes[0][0].a.slice(1)).toEqual(['dial', JSON.stringify({ host: 'kws1.web.telegram.org', ok: false, why: 'timeout', ms: 7500 })]);
+    expect(state.writes[0][1].sql).toContain('delete from ev');
+  });
+  it('does nothing without D1', () => {
+    const log = I.mkCfg({ SECRET, BOOT, PANEL_PATH: 'panel-7k' }).log;
+    expect(() => log('dial_fail', { dc: 1 })).not.toThrow();
+  });
+});
 
 describe('cross-isolate sharing via D1', () => {
   it('is off (local numbers only) when D1 or the panel is not configured', async () => {

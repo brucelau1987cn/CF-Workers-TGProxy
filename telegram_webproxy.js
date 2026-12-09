@@ -23,21 +23,33 @@ function shareKick() {
   if (shareTimer) return;
   shareTimer = setInterval(() => { const p = STATS.live.size ? shareFlush() : (clearInterval(shareTimer), shareTimer = 0, shareFlush(true)); if (CTX) CTX.waitUntil(p); }, SHARE_MS);
 }
+// Failure events worth keeping for the panel: codes, byte counts and timings only. Kept 6 hours, best effort.
+const EV_KEEP = new Set(['dial_fail', 'credit_exceeded', 'upstream_closed', 'session_denied', 'lane_close']);
+const record = (db, ev, f) => {
+  if (!db) return; const keep = ev === 'dial' ? !!f && f.ok === false : EV_KEEP.has(ev) && !(ev === 'lane_close' && f && f.code === 1000);
+  if (!keep) return;
+  const now = Date.now(), p = db.batch([db.prepare('insert into ev(ts, ev, data) values(?, ?, ?)').bind(now, ev, JSON.stringify(f || {})), db.prepare('delete from ev where ts < ?').bind(now - 6 * 3600000)]).catch(() => {});
+  if (CTX) CTX.waitUntil(p);
+};
 async function sharedStats(cfg) {
   const local = statsJson();
   if (!(cfg.d1 && cfg.panel)) return { ...local, shared: 'off' };
   try {
     let sessions = local.active.sessions, lanesN = local.active.lanes, inflight = local.active.inflight, up = local.traffic.up, dn = local.traffic.dn, since = local.since, last = local.last, n = 1;
     const events = { ...local.events }, lanes = local.lanes.map(l => ({ ...l, i: 1 }));
-    const rs = await cfg.d1.prepare('select iid, updated, stats from live where updated >= ? order by updated desc').bind(Date.now() - SHARE_STALE_MS).all();
-    for (const r of rs.results || []) {
+    const dial = { ok: local.dial.ok, msSum: local.dial.msSum, fail: { ...local.dial.fail } };
+    const res = await cfg.d1.batch([cfg.d1.prepare('select iid, updated, stats from live where updated >= ? order by updated desc').bind(Date.now() - SHARE_STALE_MS), cfg.d1.prepare('select ts, ev, data from ev order by ts desc limit 40')]);
+    const recent = [];
+    for (const r of (res[1] && res[1].results) || []) { try { recent.push({ t: r.ts, ev: r.ev, ...JSON.parse(r.data) }); } catch {} }
+    for (const r of (res[0] && res[0].results) || []) {
       if (r.iid === iid()) continue; let x; try { x = JSON.parse(r.stats); } catch { continue; } n++;
       sessions += (x.active && x.active.sessions) || 0; lanesN += (x.active && x.active.lanes) || 0; inflight += (x.active && x.active.inflight) || 0; up += (x.traffic && x.traffic.up) || 0; dn += (x.traffic && x.traffic.dn) || 0;
       if (x.since && (!since || x.since < since)) since = x.since; if (x.last > last) last = x.last;
       for (const [k, v] of Object.entries(x.events || {})) events[k] = (events[k] || 0) + v;
+      if (x.dial) { dial.ok += x.dial.ok || 0; dial.msSum += x.dial.msSum || 0; for (const [k, v] of Object.entries(x.dial.fail || {})) dial.fail[k] = (dial.fail[k] || 0) + v; }
       for (const l of x.lanes || []) lanes.push({ ...l, i: n, ageMs: l.ageMs + (Date.now() - r.updated) });
     }
-    return { ...local, shared: 'on', instances: n, since, last, active: { sessions, lanes: lanesN, inflight }, traffic: { up, dn }, events, lanes };
+    return { ...local, shared: 'on', instances: n, since, last, dial, active: { sessions, lanes: lanesN, inflight }, traffic: { up, dn }, events, lanes, recent };
   } catch { return { ...local, shared: 'error' }; }
 }
 const reply = (body = null, status = 404) => new Response(body, { status });
@@ -76,7 +88,7 @@ const protos = req => (req.headers.get('Sec-WebSocket-Protocol') ?? '').split(',
 const mkLog = on => on ? (ev, f = {}) => console.log(JSON.stringify({ ev, t: new Date().toISOString(), ...f })) : () => {};
 const num = (v, min, max, dflt) => { const s = String(v ?? '').trim(), n = Number(s); return s === '' || !Number.isFinite(n) || n < min || n > max ? dflt : Math.floor(n); };
 const flag = v => /^(?:1|true|yes|on)$/i.test(String(v ?? '').trim());
-const mkCfg = env => { const secret = String(env.SECRET || '').trim(), boot = String(env.BOOT || '').trim(); if (!secret) throw Error(); if (!boot) throw Error(); return { secret, key: getKey(secret), boot, panel: panelPath(env.PANEL_PATH), d1: env.PANEL_DB || null, acct: env.CF_ANALYTICS_TOKEN && env.CF_ACCOUNT_ID && env.PANEL_SCRIPT ? { token: String(env.CF_ANALYTICS_TOKEN).trim(), account: String(env.CF_ACCOUNT_ID).trim(), script: String(env.PANEL_SCRIPT).trim() } : null, log: (on => (ev, f) => { note(ev); on(ev, f); })(mkLog(flag(env.DEBUG))), opt: { dnPack: num(env.DN_PACK, 1024, 1048576, CFG.dnPack), upPack: num(env.UP_PACK, 1024, 1048576, CFG.upPack), dnMs: num(env.DN_MS, 0, 1000, CFG.dnMs), bootTtl: num(env.BOOT_TTL, 10, 3600, CFG.bootTtl), sessTtl: num(env.SESSION_TTL, 30, 604800, CFG.sessTtl), upInflight: num(env.UP_INFLIGHT, 65536, 67108864, CFG.upInflight) }, }; };
+const mkCfg = env => { const d1 = env.PANEL_DB || null; const secret = String(env.SECRET || '').trim(), boot = String(env.BOOT || '').trim(); if (!secret) throw Error(); if (!boot) throw Error(); return { secret, key: getKey(secret), boot, panel: panelPath(env.PANEL_PATH), d1, acct: env.CF_ANALYTICS_TOKEN && env.CF_ACCOUNT_ID && env.PANEL_SCRIPT ? { token: String(env.CF_ANALYTICS_TOKEN).trim(), account: String(env.CF_ACCOUNT_ID).trim(), script: String(env.PANEL_SCRIPT).trim() } : null, log: (on => (ev, f) => { note(ev); record(d1, ev, f); on(ev, f); })(mkLog(flag(env.DEBUG))), opt: { dnPack: num(env.DN_PACK, 1024, 1048576, CFG.dnPack), upPack: num(env.UP_PACK, 1024, 1048576, CFG.upPack), dnMs: num(env.DN_MS, 0, 1000, CFG.dnMs), bootTtl: num(env.BOOT_TTL, 10, 3600, CFG.bootTtl), sessTtl: num(env.SESSION_TTL, 30, 604800, CFG.sessTtl), upInflight: num(env.UP_INFLIGHT, 65536, 67108864, CFG.upInflight) }, }; };
 const readSmall = async (req, max) => { const len = Number(req.headers.get('Content-Length')); if (Number.isFinite(len) && len > max) return null; const reader = req.body?.getReader?.(); if (!reader) { const b = new Uint8Array(await req.arrayBuffer()); return b.byteLength > max ? null : b; } const parts = []; let n = 0; for (;;) { const { done, value } = await reader.read(); if (done) break; const b = u8(value); n += b.byteLength; if (n > max) { reader.cancel().catch(() => {}); return null; } parts.push(b); } return cat(...parts); };
 async function mkCap(secret, host) { const key = macKey( getKey(secret, true), `bridge:${String(secret).trim().toLowerCase()}`, ); const sig = await sign( key, txt.encode(`tdesktop-web-proxy-bridge-v1\n${hostOf(host)}`), ); return b64(sig); }
 async function bridge(url, secret) { if (url.pathname !== '/' || url.search.length !== 51) return null; const cand = url.search.slice(8); if (url.search !== `?bridge=${cand}` || !/^[A-Za-z0-9_-]{43}$/.test(cand)) return null; const host = hostOf(url.hostname); const want = await mkCap(secret, host); if (cand.length !== want.length) return null; let diff = 0; for (let i = 0; i < want.length; i++) diff |= cand.charCodeAt(i) ^ want.charCodeAt(i); return diff === 0 ? host : null; }
@@ -87,11 +99,12 @@ const mkCtr = (key, ctr) => { let iv = dup(ctr), tail = nil; const ready = CRYPT
 async function cipher(head, secret, reverse) { const mat = dup(u8(head).subarray(8, 56)); if (reverse) mat.reverse(); const key = secret.byteLength ? await sha(cat(mat.subarray(0, 32), secret)) : mat.subarray(0, 32); return mkCtr(key, mat.subarray(32, 48)); }
 async function wireHead(head) { const ctr = await cipher(head, nil, false); const raw = await ctr.crypt(head); raw.set(u8(head).subarray(0, 56)); return { wire: raw, cipher: ctr }; }
 const hosts = (dc, media) => [ `kws${dc}${media ? '-1' : ''}.web.telegram.org`, `kws${dc}${media ? '' : '-1'}.web.telegram.org`, ];
-async function dial({ target, media, signal, opt, log }) { for (const host of hosts(target + 1, media)) { if (signal?.aborted) throw Error(); const url = `wss://${host}/apiws`; let kws; try { kws = mkWire(new WebSocket(url, 'binary'), 7500, signal, opt); await kws.ready; if (signal?.aborted) throw Error(); log('dial', { host, ok: true }); return kws; } catch (err) { kws?.close(); if (signal?.aborted) throw err; log('dial', { host, ok: false }); } } throw Error(); }
-const mkWire = (ws, ms, signal, opt = CFG) => { const q = [], wait = []; let h = 0, qBytes = 0, closed = false, dead = false, up = false, fault = null; let pWake = null, pNeed, openTimer, readyOk, readyBad;
+const DIAL = { ok: 0, msSum: 0, fail: {} };
+async function dial({ target, media, signal, opt, log }) { for (const host of hosts(target + 1, media)) { if (signal?.aborted) throw Error(); const url = `wss://${host}/apiws`; let kws; const t0 = Date.now(); try { kws = mkWire(new WebSocket(url, 'binary'), 7500, signal, opt); await kws.ready; if (signal?.aborted) throw Error(); DIAL.ok++; DIAL.msSum += Date.now() - t0; log('dial', { host, ok: true, ms: Date.now() - t0 }); return kws; } catch (err) { kws?.close(); const w = kws ? String(kws.why || 'error') : 'error'; DIAL.fail[w] = (DIAL.fail[w] || 0) + 1; if (signal?.aborted) throw err; log('dial', { host, ok: false, why: w, ms: Date.now() - t0 }); } } throw Error(); }
+const mkWire = (ws, ms, signal, opt = CFG) => { const q = [], wait = []; let h = 0, qBytes = 0, closed = false, dead = false, up = false, fault = null; let pWake = null, pNeed, openTimer, readyOk, readyBad, why = '';
   const ready = new Promise((ok, bad) => { readyOk = ok; readyBad = bad; });
-  const onAbort = () => { end(Error()); close(); };
-  const onOpen = () => { if (closed) return; if (ws.protocol !== 'binary') { end(Error()); close(); return; } up = true; clearTimeout(openTimer); readyOk(api); };
+  const onAbort = () => { why = 'abort'; end(Error()); close(); };
+  const onOpen = () => { if (closed) return; if (ws.protocol !== 'binary') { why = 'protocol'; end(Error()); close(); return; } up = true; clearTimeout(openTimer); readyOk(api); };
   const onData = (v) => { if (closed) return; const b = v instanceof Uint8Array ? v : new Uint8Array(v); if (!b.byteLength) return; const waiter = wait.shift(); if (waiter) waiter.resolve(b); else { q.push(b); qBytes += b.byteLength; if (pWake && (qBytes >= pNeed || b.byteLength >= opt.dnPack)) pWake(); } };
   const end = (err = null) => { if (closed) return; closed = true; fault = err; clearTimeout(openTimer); signal?.removeEventListener('abort', onAbort); if (!up) readyBad(err || Error()); pWake?.(); for (const waiter of wait.splice(0)) err ? waiter.reject(err) : waiter.resolve(null); };
   const write = async (v) => { await ready; if (closed) throw fault || Error(); ws.send(u8(v)); };
@@ -99,11 +112,11 @@ const mkWire = (ws, ms, signal, opt = CFG) => { const q = [], wait = []; let h =
   const pack = async () => { const first = await take(); if (dead) return null; if (!first || first.byteLength >= opt.dnPack) return first; if (!closed && qBytes < opt.dnPack - first.byteLength) { await new Promise(ok => { pNeed = opt.dnPack - first.byteLength; const timer = setTimeout(() => pWake?.(), opt.dnMs); pWake = () => { clearTimeout(timer); pWake = null; ok(); }; }); } if (dead) return null; let n = first.byteLength, end = h; while (end < q.length && n + q[end].byteLength <= opt.dnPack) { n += q[end++].byteLength; } if (end === h) return first; const b = new Uint8Array(n); b.set(first); let o = first.byteLength; while (h < end) { const part = q[h]; q[h++] = null; b.set(part, o); o += part.byteLength; qBytes -= part.byteLength; } trim(); return b; };
   const trim = () => { if (h === q.length) { q.length = 0; h = 0; } else if (h >= 256 && h * 2 >= q.length) { q.splice(0, h); h = 0; } };
   const close = () => { if (dead) return; dead = true; if (!closed) end(); q.length = h = qBytes = 0; try { ws.close(1000); } catch {} };
-  const api = { ready, write, readPack: pack, close, get closed() { return closed; } };
+  const api = { ready, write, readPack: pack, close, get closed() { return closed; }, get why() { return why; } };
   ws.binaryType = 'arraybuffer'; ws.addEventListener('open', onOpen);
-  ws.addEventListener('message', e => onData(e.data)); ws.addEventListener('error', () => end(Error()));
-  ws.addEventListener('close', e => end( e?.code && e.code !== 1000 ? Error() : null, ));
-  openTimer = setTimeout(() => { end(Error()); close(); }, ms);
+  ws.addEventListener('message', e => onData(e.data)); ws.addEventListener('error', () => { why = why || 'error'; end(Error()); });
+  ws.addEventListener('close', e => { if (!closed) why = 'closed' + (e?.code ?? ''); end( e?.code && e.code !== 1000 ? Error() : null, ); });
+  openTimer = setTimeout(() => { why = 'timeout'; end(Error()); close(); }, ms);
   signal?.addEventListener('abort', onAbort, { once: true }); if (signal?.aborted) onAbort(); return api; };
 const mkPkt = mode => { let tail = nil;
   const push = (v) => { const b = u8(v); if (b.byteLength) tail = tail.byteLength ? cat(tail, b) : b; const pkts = []; let o = 0; for (;;) { const avail = tail.byteLength - o; let hLen; let pLen; if (mode === 0xef) { if (avail < 1) break; let words = tail[o] & 0x7f; if (words === 0x7f) { if (avail < 4) break; words = tail[o + 1] | (tail[o + 2] << 8) | (tail[o + 3] << 16); hLen = 4; } else hLen = 1; pLen = words * 4; } else { if (avail < 4) break; pLen = new DataView( tail.buffer, tail.byteOffset + o, 4, ).getUint32(0, true) & 0x7fffffff; hLen = 4; } if (!pLen || pLen > 8 * 1024 * 1024) throw Error(); const total = hLen + pLen; if (avail < total) break; pkts.push(tail.subarray(o, o + total)); o += total; } if (o) tail = o === tail.byteLength ? nil : tail.slice(o); if (tail.byteLength > 8 * 1024 * 1024 + 4) throw Error(); return pkts; }; const clear = () => { tail = nil; }; return { push, clear }; };
@@ -158,7 +171,7 @@ if(!init&&aNonce&&android&&typeof android.postMessage==='function'){ const aPort
     .replace('__BOOTSTRAP__', JSON.stringify(String(boot))).replace('__SESS_TTL_MS__', String(Math.max(90000, Number(ttlMs) || 300000)));
   const csp = [ "default-src 'none'", "base-uri 'none'", "child-src 'none'", `connect-src 'self' wss://${host}`, "font-src 'none'", "form-action 'none'", 'frame-ancestors http://127.0.0.1:*', "frame-src 'none'", "img-src 'none'", "manifest-src 'none'", "media-src 'none'", "object-src 'none'", `script-src 'nonce-${nonce}'`, "style-src 'none'", "worker-src 'none'", 'sandbox allow-same-origin allow-scripts', ].join('; '); return { body, csp }; }
 const panelPath = v => { const s = String(v || '').trim().replace(/^\/+|\/+$/g, '').toLowerCase(); return /^[a-z0-9][a-z0-9_-]{3,63}$/.test(s) ? s : ''; };
-const statsJson = () => { const now = Date.now(); return { ok: true, version: VERSION, since: STATS.since, last: STATS.last, active: { sessions: [...leases.values()].filter(v => v.active.size).length, lanes: STATS.live.size, inflight }, traffic: { up: STATS.up, dn: STATS.dn }, leases: leases.size, events: STATS.events, lanes: [...STATS.live].map(l => ({ sid: l.sid, dc: l.dc, media: l.media, up: l.up, dn: l.dn, ageMs: now - l.since })) }; };
+const statsJson = () => { const now = Date.now(); return { ok: true, version: VERSION, since: STATS.since, last: STATS.last, active: { sessions: [...leases.values()].filter(v => v.active.size).length, lanes: STATS.live.size, inflight }, traffic: { up: STATS.up, dn: STATS.dn }, leases: leases.size, events: STATS.events, dial: { ok: DIAL.ok, msSum: DIAL.msSum, fail: { ...DIAL.fail } }, lanes: [...STATS.live].map(l => ({ sid: l.sid, dc: l.dc, media: l.media, up: l.up, dn: l.dn, ageMs: now - l.since })) }; };
 
 // One real MTProto handshake (req_pq_multi -> resPQ) from this instance to Telegram DC1, same dial/obfuscation path as the lanes.
 let lastTest = 0;
@@ -243,7 +256,7 @@ h1{font-size:18px;margin:0}h2{font-size:14px;margin:24px 0 8px;color:#aab3c2}.ve
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:16px}.card{background:#121721;border:1px solid #1f2735;border-radius:8px;padding:12px 14px}
 .cards.four{grid-template-columns:repeat(auto-fit,minmax(165px,1fr))}.card b{display:block;font-size:22px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.card small{color:#8a93a3}.ok{color:#3ecf8e}.bad{color:#ff6b6b}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}.scroll{overflow-x:auto}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #1f2735};white-space:nowrapth{color:#8a93a3;font-weight:500;font-size:12px}
-.empty{color:#5b6472}p{margin:6px 0}.hint{color:#8a93a3;font-size:12px}.chart{display:flex;align-items:flex-end;gap:6px;height:84px;margin:14px 0 2px}.chart .col{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;height:100%;min-width:0}.chart i{display:block;width:100%;min-height:2px;background:#2b6cf6;border-radius:3px 3px 0 0}.chart i.err{background:#ff6b6b}.chart small{color:#5b6472;font-size:10px}@media (max-width:520px){.chart small{font-size:9px}.chart .col:nth-child(even) small{visibility:hidden}}
+.empty{color:#5b6472}p{margin:6px 0}.hint{color:#8a93a3;font-size:12px}.evline{color:#ffb4a8;font-size:13px;line-height:1.7}.chart{display:flex;align-items:flex-end;gap:6px;height:84px;margin:14px 0 2px}.chart .col{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;height:100%;min-width:0}.chart i{display:block;width:100%;min-height:2px;background:#2b6cf6;border-radius:3px 3px 0 0}.chart i.err{background:#ff6b6b}.chart small{color:#5b6472;font-size:10px}@media (max-width:520px){.chart small{font-size:9px}.chart .col:nth-child(even) small{visibility:hidden}}
 button{background:#2b6cf6;color:#fff;border:0;border-radius:6px;padding:8px 14px;font-size:14px;cursor:pointer}button:disabled{opacity:.6}
 pre{background:#121721;border:1px solid #1f2735;border-radius:8px;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;min-height:20px;font-size:12px;margin:8px 0 0}
 dl{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:0 20px;margin:0}dl div{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid #1f2735;padding:4px 0}dt{color:#8a93a3}dd{margin:0}
@@ -259,6 +272,7 @@ footer{color:#5b6472;font-size:12px;margin-top:28px;border-top:1px solid #1f2735
 <div class="card"><b id="rq">–</b><small>处理过的请求</small></div>
 </div>
 <h2>当前连接</h2><div class="scroll"><table><thead><tr><th>实例</th><th>Telegram 机房</th><th>类型</th><th>上行</th><th>下行</th><th>已持续</th></tr></thead><tbody id="rows"></tbody></table></div><p class="empty" id="none">当前没有活动连接</p>
+<h2>最近的异常</h2><p class="hint">最近 6 小时内记录的失败事件：连 Telegram 失败及原因、流量额度超限、被 Telegram 断开、异常关闭的连接。正常的连接开关不记录。</p><div id="evs" class="hint">加载中…</div>
 <h2>线路自检</h2><p class="hint">从本实例向 Telegram 发起一次真实的握手请求，验证「Worker → Telegram」这一段是否通畅。打开页面时自动执行一次。</p><button id="test" type="button">重新自检</button><pre id="out">等待自检…</pre>
 <h2>全站统计</h2><p class="hint">来自 Cloudflare 的全站汇总，约延迟 1–2 分钟刷新。上面的「当前连接」和「累计流量」只汇总最近有活动的运行实例，要看整体用量请看这一段。</p><div id="acct" class="hint">加载中…</div>
 <h2>事件计数</h2><p class="hint">最近有活动的运行实例的事件次数，完全没有流量时归零属于正常现象。</p><dl id="events"></dl>
@@ -284,6 +298,13 @@ footer{color:#5b6472;font-size:12px;margin-top:28px;border-top:1px solid #1f2735
     const rows = $('rows'); rows.textContent = '';
     d.lanes.forEach((l, i) => { const tr = document.createElement('tr'); cell(tr, '#' + (l.i || 1)); cell(tr, l.dc ? 'DC' + l.dc : '识别中'); cell(tr, l.media ? '媒体' : '普通'); cell(tr, kb(l.up)); cell(tr, kb(l.dn)); cell(tr, dur(l.ageMs)); rows.appendChild(tr); });
     $('none').textContent = d.active.lanes ? '' : '当前没有活动连接';
+    const WHY = { timeout: '超时（7.5 秒内没连上）', error: '连接出错', abort: '客户端已离开', closed1000: '刚连上就被对方关闭' };
+    const EV = { dial: '连 Telegram 失败', dial_fail: 'Telegram 的两个入口都连不上', credit_exceeded: '流量额度超限，连接被关闭', upstream_closed: 'Telegram 断开了连接', lane_close: '连接异常关闭', session_denied: '会话被拒绝' };
+    const box = $('evs'); box.textContent = '';
+    if (!d.recent) { box.textContent = '未启用记录（没有配置 D1）'; } else if (!d.recent.length) { box.textContent = '最近 6 小时没有失败事件'; } else {
+      for (const e of d.recent.slice(0, 12)) { const line = document.createElement('div'); line.className = 'evline'; const dt = new Date(e.t); const hh = n => String(n).padStart(2, '0');
+        const detail = e.ev === 'dial' ? (e.host || '') + '：' + (WHY[e.why] || e.why || '未知') + (e.ms ? '，等了 ' + e.ms + ' 毫秒' : '') : e.ev === 'dial_fail' ? '机房 DC' + e.dc + (e.media ? '（媒体）' : '') : e.ev === 'credit_exceeded' ? '单次 ' + e.n + ' 字节' : e.ev === 'lane_close' ? '关闭码 ' + e.code + ({ 1006: '（连接意外中断）', 1008: '（数据不合规或超出限制）', 1009: '（数据过大）', 1011: '（程序内部出错）', 1013: '（服务端繁忙，稍后重试）' }[e.code] || '') : '';
+        line.textContent = hh(dt.getHours()) + ':' + hh(dt.getMinutes()) + ':' + hh(dt.getSeconds()) + '  ' + (EV[e.ev] || e.ev) + (detail ? '  ' + detail : ''); box.appendChild(line); } }
     const dl = $('events'); dl.textContent = '';
     for (const [k, v] of Object.entries(d.events).sort((a, b) => b[1] - a[1])) { if (k === 'http_101') continue; const box = document.createElement('div'); const dt = document.createElement('dt'); dt.textContent = LABEL[k] || k; const dd = document.createElement('dd'); dd.textContent = v; box.append(dt, dd); dl.appendChild(box); }
   }
@@ -344,4 +365,4 @@ const route = async (req, env) => {
   const sess = mkSession({ secret: cfg.key, sid, lease, opt: cfg.opt, log: cfg.log, onClose: () => lease.active.delete(sid) }); const { 0: client, 1: server } = new WebSocketPair();
   try { sess.attach(server); } catch { sess.close(); return reply(null, 409); }
   return new Response(null, { status: 101, webSocket: client, headers: { 'Sec-WebSocket-Protocol': proto, 'Sec-WebSocket-Extensions': '', }, }); };
-export const _internals = { enc, getFrame, frames, check, headOf, mkHead, getKey, hostOf, mkCap, mkCtr, step, cipher, mkPkt, mkToken, mkBoot, mkSess, verify, hello, mkCfg, readSmall, mkPage, bridge, hosts, u8, cat, un64, mkWire, panelPath, statsJson, selfTest, mkPanel, accountStats, acctCache, sharedStats, shareFlush };
+export const _internals = { enc, getFrame, frames, check, headOf, mkHead, getKey, hostOf, mkCap, mkCtr, step, cipher, mkPkt, mkToken, mkBoot, mkSess, verify, hello, mkCfg, readSmall, mkPage, bridge, hosts, u8, cat, un64, mkWire, panelPath, statsJson, selfTest, mkPanel, accountStats, acctCache, sharedStats, shareFlush, dial, resetStats: (keep = {}) => { for (const k of Object.keys(STATS.events || {})) delete STATS.events[k]; STATS.since = keep.since; STATS.last = keep.last; } };
