@@ -1,0 +1,31 @@
+# 手动部署到 Cloudflare Workers（main 分支）
+#
+# 需要在仓库 Settings → Secrets and variables → Actions 配置：
+#   CLOUDFLARE_API_TOKEN   —— 权限：Account / Workers Scripts / Edit（模板 "Edit Cloudflare Workers"）
+#   CLOUDFLARE_ACCOUNT_ID  —— Cloudflare 账户 ID
+#
+# SECRET / BOOT 不经过 GitHub，部署后在本地一次性写入 Worker：
+#   npx wrangler secret put SECRET
+#   npx wrangler secret put BOOT
+
+name: Deploy
+
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm test
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          preCommands: cp wrangler.toml.example wrangler.toml
+          command: deploy

@@ -1,0 +1,17 @@
+{
+  "name": "cf-workers-tgproxy",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Workers Telegram Web/MTProto WebSocket proxy relay (KWS Lanes)",
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "test": "vitest run",
+    "check": "node --check telegram_webproxy.js",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "vitest": "^3.0.0",
+    "ws": "^8.23.1"
+  }
+}

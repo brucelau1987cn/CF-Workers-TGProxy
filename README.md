@@ -6,6 +6,45 @@ Cloudflare Workers 的 Telegram Web/MTProto WebSocket 代理中继（KWS Lanes�
 
 它不再依赖一套独立的 MTProxy / middle proxy 后端：Worker 在本地解开客户端 MTProto 传输层的 obfuscation，再用自己生成的随机密钥重新封一层，拨 Telegram 官方的 Web K 入口。内层 MTProto 载荷始终由客户端端到端加密，Worker 不接触、也不做 mtp 层加解密。
 
+## 本 Fork 的改动（brucelau1987cn）
+
+在上游 `e565c57` 基础上做了以下改动，协议与 wire 格式不变，可直接覆盖原 Worker：
+
+1. **session token 自动续期（修复长连接掉线）**：上游页面只在建立会话时拿一次 token（5 分钟有效），之后新开任何一条 lane 都会因 token 过期被拒，进而让整个代理会话失败。现在页面每 `SESSION_TTL / 3` 自动用旧 token 换新 token（新开的 lane 使用新 token，已建立的 lane 不受影响）；服务端允许**过期未超过一个 TTL** 的 token 仅用于换新，不能用于开 lane。
+2. **lane 握手失败不再拖垮整个会话**：新 lane 在打开前失败时，只结束这一条 lane 并通知客户端重试，不再关闭整个代理会话。
+3. **请求体上限**：`POST /api/v1/session` 只读取最多 1 KB（先看 `Content-Length`，再按流式读取截断），避免超大请求体打满 isolate 内存。
+4. **上行在途字节全局上限**：单 isolate 内所有 lane 的上行在途数据合计不超过 `UP_INFLIGHT`（默认 16 MB），超过的 lane 以 `1008` 关闭。
+5. **结构化日志**：设置 `DEBUG=1` 后输出 JSON 行日志，便于排障（事件见下表）。
+6. **参数可配置**：聚合窗口、TTL 等可通过环境变量覆盖（见「当前配置」）。
+7. **工程化**：`wrangler.toml.example`、GitHub Actions（CI + 手动部署）、vitest 单元测试（`npm test`）。
+8. **性能微优化**：分帧时复用 `DataView`，减少每帧的对象分配。
+
+未改动的设计取舍：会话租约（lease）仍是 isolate 本地状态，不使用 Durable Object。多 isolate 下 `DELETE /api/v1/session` 只保证断开落在同一 isolate 上的 lane。
+
+### 部署
+
+```bash
+cp wrangler.toml.example wrangler.toml
+npx wrangler secret put SECRET   # openssl rand -hex 16
+npx wrangler secret put BOOT     # openssl rand -hex 24
+npx wrangler deploy
+```
+
+`compatibility_date` 需 **≥ 2026-04-07**：代码用 `accept({ allowHalfOpen: true })` 让代理两侧各自完成关闭握手，更早的日期会退回自动应答 Close 的行为。
+
+### 日志事件（`DEBUG=1`）
+
+| 事件 | 字段 | 含义 |
+| --- | --- | --- |
+| `session_create` | `renew` | 建会话或续期成功，`renew=true` 表示续期 |
+| `session_denied` | `why` | 鉴权失败或请求体非法 |
+| `session_delete` | | 客户端注销会话 |
+| `lane_open` / `lane_close` | `sid`、`code` | lane 建立 / 关闭（`code` 为关闭码） |
+| `dial` | `host`、`ok` | 拨号 KWS 结果，每次尝试一行 |
+| `dial_fail` | `dc`、`media` | 所有 KWS 入口都拨不通 |
+| `upstream_closed` | | Telegram 侧主动断开 |
+| `credit_exceeded` | `sid`、`n`、`inflight` | 单 lane 信用或全局在途上限被突破 |
+
 ## 核心能力
 
 当前代码主线包含：
@@ -117,14 +156,15 @@ TG 客户端本身就有多流、并且会自动分流，所以 lanes 让**每�
 
 | 变量 | 意义 | 默认值 |
 | --- | --- | --- |
-| `dnPack` | 下行聚合上限 | `32 * 1024` |
-| `upPack` | 上行合包目标 | `20 * 1024` |
-| `dnMs` | 下行 quiet-window | `1`（ms） |
+| `dnPack` | 下行聚合上限 | `32 * 1024`（`DN_PACK`） |
+| `upPack` | 上行合包目标 | `20 * 1024`（`UP_PACK`） |
+| `dnMs` | 下行 quiet-window | `1`（ms）（`DN_MS`） |
 | lane 上限 | 单会话并发 lane 数 | `128` |
 | `laneMax` / `laneItems` | 单 lane 字节 / 条数上限 | `8MB` / `1024` |
 | `qMax` / `iMax` | 整会话字节 / 条数上限 | `32MB` / `16384` |
-| bootstrap TTL | 一次性接入 token | `2` 分钟 |
-| session TTL | 会话 token | `5` 分钟 |
+| bootstrap TTL | 一次性接入 token | `2` 分钟（`BOOT_TTL`） |
+| session TTL | 会话 token，页面每 1/3 TTL 自动续期 | `5` 分钟（`SESSION_TTL`） |
+| `UP_INFLIGHT` | 单 isolate 上行在途字节合计上限 | `16` MB |
 | KWS 端点 | Telegram Web K 出站 | `kws{1..5}[-1].web.telegram.org/apiws` |
 
 ## 密钥配置
@@ -158,7 +198,10 @@ TG 客户端本身就有多流、并且会自动分流，所以 lanes 让**每�
 
 | 文件 | 说明 |
 | --- | --- |
-| [telegram_webproxy.js](./telegram_webproxy.js) | Worker 主实现：页面 / session / lane / obfuscation / KWS 中继 |
+| telegram_webproxy.js | Worker 主实现：页面 / session / lane / obfuscation / KWS 中继 |
+| wrangler.toml.example | Cloudflare Workers 部署配置模板 |
+| test/worker.test.js | 单元测试（分帧、令牌、AES-CTR、分帧器、HTTP 路由） |
+| .github/workflows | CI（`ci.yml`）与手动部署（`deploy.yml`） |
 
 ## 访问优化（CNAME / SaaS 优选）
 

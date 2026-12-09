@@ -1,0 +1,27 @@
+# Cloudflare Workers 部署配置模板
+# 用法：cp wrangler.toml.example wrangler.toml，按需修改后 `npx wrangler deploy`
+# SECRET / BOOT 是密钥，不要写进本文件，用：npx wrangler secret put SECRET / BOOT
+
+name = "cf-workers-tgproxy"
+main = "telegram_webproxy.js"
+
+# accept({ allowHalfOpen: true }) 需要 >= 2026-04-07 的 compatibility_date，
+# 更早的日期会退回“收到 Close 自动回 Close”，代理两侧关闭不同步。
+compatibility_date = "2026-04-07"
+
+workers_dev = true
+
+# 绑定自有域名（推荐，README「访问优化」一节）：
+# [[routes]]
+# pattern = "tg.example.com"
+# custom_domain = true
+
+# ---- 以下全部可选，不填即用默认值 ----
+[vars]
+# DEBUG = "1"            # 打开结构化日志（JSON 行）
+# DN_PACK = "32768"      # 下行聚合上限（字节），1024 ~ 1048576
+# UP_PACK = "20480"      # 上行合包目标（字节），1024 ~ 1048576
+# DN_MS = "1"            # 下行 quiet-window（毫秒），0 ~ 1000
+# BOOT_TTL = "120"       # bootstrap token 有效期（秒），10 ~ 3600
+# SESSION_TTL = "300"    # session token 有效期（秒），30 ~ 604800
+# UP_INFLIGHT = "16777216"  # 单 isolate 上行在途字节上限，65536 ~ 67108864
