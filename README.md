@@ -46,6 +46,16 @@ npx wrangler deploy
 | `upstream_closed` | | Telegram 侧主动断开 |
 | `credit_exceeded` | `sid`、`n`、`inflight` | 单 lane 信用或全局在途上限被突破 |
 
+## 部署后验证（必做）
+
+单元测试跑在 Node 上，覆盖不到 Cloudflare 运行时的差异。每次部署后用真实流量验证一次完整握手：
+
+```bash
+TGPROXY_HOST=你的域名 TGPROXY_SECRET=你的密钥 npm run probe
+```
+
+脚本模拟客户端页面：拉 bridge 页 → 建会话 → 向 DC1 / DC2 / DC4 各开一条 lane 发混淆的 `req_pq_multi`，要求每条都收到回显了本地 nonce 的 `resPQ`，再验证 token 续期、伪造 token 被拒、会话注销。全绿输出 `"result": "PASS"` 且退出码为 0。
+
 ## 核心能力
 
 当前代码主线包含：
