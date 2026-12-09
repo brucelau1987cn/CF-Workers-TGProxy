@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
 import worker, { _internals as I } from '../telegram_webproxy.js';
 
 const SECRET = '00112233445566778899aabbccddeeff';
@@ -253,5 +254,17 @@ describe('HTTP routes', () => {
     expect(events.map(e => e.ev)).toEqual(['session_create', 'session_denied']);
     expect(events[0].renew).toBe(false);
     expect(typeof events[0].t).toBe('string');
+  });
+});
+
+describe('Cloudflare runtime compatibility', () => {
+  // workerd's DataView constructor only accepts an ArrayBuffer; Node and browsers also accept a
+  // typed array, so a `new DataView(someUint8Array)` passes every other test and still throws in production.
+  it('every DataView is built on an ArrayBuffer, never on a typed array', () => {
+    const src = readFileSync(new URL('../telegram_webproxy.js', import.meta.url), 'utf8');
+    const args = [...src.matchAll(/new DataView\(((?:[^(),]|\([^()]*\))+)/g)].map(m => m[1].trim());
+    expect(args.length).toBeGreaterThan(5);
+    const arrayBuffers = new Set(['v', 'b']); // declared as `new ArrayBuffer(...)` in the page script
+    for (const arg of args) expect(arrayBuffers.has(arg) || arg.endsWith('.buffer'), `new DataView(${arg})`).toBe(true);
   });
 });

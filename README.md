@@ -18,6 +18,7 @@ Cloudflare Workers 的 Telegram Web/MTProto WebSocket 代理中继（KWS Lanes�
 6. **参数可配置**：聚合窗口、TTL 等可通过环境变量覆盖（见「当前配置」）。
 7. **工程化**：`wrangler.toml.example`、GitHub Actions（CI + 手动部署）、vitest 单元测试（`npm test`）。
 8. **性能微优化**：分帧时复用 `DataView`，减少每帧的对象分配。
+9. **修复 `2b928d5` 引入的线上故障**：该提交误把 `new DataView(delta.buffer)` 写成了 `new DataView(delta)`。这种写法在 Node 和浏览器里合法，单测全部通过，但 Cloudflare 运行时的 `DataView` 只接受 `ArrayBuffer`，线上会在第一个上行包转发成功后抛出 `First argument to DataView constructor must be an ArrayBuffer` 并关闭该 lane，代理实际不可用。现已改回，并增加一条扫描源码的回归测试。**部署后请务必用真实客户端或端到端探针验证握手，单测通过不代表线上可用。**
 
 未改动的设计取舍：会话租约（lease）仍是 isolate 本地状态，不使用 Durable Object。多 isolate 下 `DELETE /api/v1/session` 只保证断开落在同一 isolate 上的 lane。
 
@@ -200,7 +201,7 @@ TG 客户端本身就有多流、并且会自动分流，所以 lanes 让**每�
 | --- | --- |
 | telegram_webproxy.js | Worker 主实现：页面 / session / lane / obfuscation / KWS 中继 |
 | wrangler.toml.example | Cloudflare Workers 部署配置模板 |
-| test/worker.test.js | 单元测试（分帧、令牌、AES-CTR、分帧器、HTTP 路由） |
+| test/worker.test.js | 单元测试（分帧、令牌、AES-CTR、分帧器、HTTP 路由、Cloudflare 运行时兼容性检查） |
 | .github/workflows | CI（`ci.yml`）与手动部署（`deploy.yml`） |
 
 ## 访问优化（CNAME / SaaS 优选）
