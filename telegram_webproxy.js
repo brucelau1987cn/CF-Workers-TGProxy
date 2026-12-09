@@ -1,7 +1,11 @@
+const VERSION = '1.2.0';
 const CFG = { dnPack: 32 * 1024, upPack: 20 * 1024, dnMs: 1, bootTtl: 120, sessTtl: 300, upInflight: 16 * 1024 * 1024 };
-export default { fetch: (req, env) => route(req, env) };
+export default { fetch: async (req, env) => { const res = await route(req, env); note('http_' + res.status); return res; } };
 const txt = new TextEncoder(), dec = new TextDecoder(), nil = new Uint8Array(0), badHead = new Set(['HEAD', 'POST', 'GET ', 'OPTI']);
 const CRYPTO = globalThis.crypto, macKeys = new Map(), leases = new Map(); let inflight = 0;
+// Per-isolate counters for the optional status panel (see PANEL_PATH). Aggregate numbers only: never tokens or addresses.
+const STATS = { since: 0, last: 0, up: 0, dn: 0, events: {}, live: new Set() };
+const note = (ev, n = 1) => { if (!STATS.since) STATS.since = Date.now(); STATS.events[ev] = (STATS.events[ev] || 0) + n; STATS.last = Date.now(); };
 const reply = (body = null, status = 404) => new Response(body, { status });
 function u8(v) { if (v instanceof Uint8Array && v.constructor === Uint8Array) return v; if (v instanceof ArrayBuffer) return new Uint8Array(v); if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength); throw TypeError(); }
 const dup = v => u8(v).slice();
@@ -38,7 +42,7 @@ const protos = req => (req.headers.get('Sec-WebSocket-Protocol') ?? '').split(',
 const mkLog = on => on ? (ev, f = {}) => console.log(JSON.stringify({ ev, t: new Date().toISOString(), ...f })) : () => {};
 const num = (v, min, max, dflt) => { const s = String(v ?? '').trim(), n = Number(s); return s === '' || !Number.isFinite(n) || n < min || n > max ? dflt : Math.floor(n); };
 const flag = v => /^(?:1|true|yes|on)$/i.test(String(v ?? '').trim());
-const mkCfg = env => { const secret = String(env.SECRET || '').trim(), boot = String(env.BOOT || '').trim(); if (!secret) throw Error(); if (!boot) throw Error(); return { secret, key: getKey(secret), boot, log: mkLog(flag(env.DEBUG)), opt: { dnPack: num(env.DN_PACK, 1024, 1048576, CFG.dnPack), upPack: num(env.UP_PACK, 1024, 1048576, CFG.upPack), dnMs: num(env.DN_MS, 0, 1000, CFG.dnMs), bootTtl: num(env.BOOT_TTL, 10, 3600, CFG.bootTtl), sessTtl: num(env.SESSION_TTL, 30, 604800, CFG.sessTtl), upInflight: num(env.UP_INFLIGHT, 65536, 67108864, CFG.upInflight) }, }; };
+const mkCfg = env => { const secret = String(env.SECRET || '').trim(), boot = String(env.BOOT || '').trim(); if (!secret) throw Error(); if (!boot) throw Error(); return { secret, key: getKey(secret), boot, panel: panelPath(env.PANEL_PATH), acct: env.CF_ANALYTICS_TOKEN && env.CF_ACCOUNT_ID && env.PANEL_SCRIPT ? { token: String(env.CF_ANALYTICS_TOKEN).trim(), account: String(env.CF_ACCOUNT_ID).trim(), script: String(env.PANEL_SCRIPT).trim() } : null, log: (on => (ev, f) => { note(ev); on(ev, f); })(mkLog(flag(env.DEBUG))), opt: { dnPack: num(env.DN_PACK, 1024, 1048576, CFG.dnPack), upPack: num(env.UP_PACK, 1024, 1048576, CFG.upPack), dnMs: num(env.DN_MS, 0, 1000, CFG.dnMs), bootTtl: num(env.BOOT_TTL, 10, 3600, CFG.bootTtl), sessTtl: num(env.SESSION_TTL, 30, 604800, CFG.sessTtl), upInflight: num(env.UP_INFLIGHT, 65536, 67108864, CFG.upInflight) }, }; };
 const readSmall = async (req, max) => { const len = Number(req.headers.get('Content-Length')); if (Number.isFinite(len) && len > max) return null; const reader = req.body?.getReader?.(); if (!reader) { const b = new Uint8Array(await req.arrayBuffer()); return b.byteLength > max ? null : b; } const parts = []; let n = 0; for (;;) { const { done, value } = await reader.read(); if (done) break; const b = u8(value); n += b.byteLength; if (n > max) { reader.cancel().catch(() => {}); return null; } parts.push(b); } return cat(...parts); };
 async function mkCap(secret, host) { const key = macKey( getKey(secret, true), `bridge:${String(secret).trim().toLowerCase()}`, ); const sig = await sign( key, txt.encode(`tdesktop-web-proxy-bridge-v1\n${hostOf(host)}`), ); return b64(sig); }
 async function bridge(url, secret) { if (url.pathname !== '/' || url.search.length !== 51) return null; const cand = url.search.slice(8); if (url.search !== `?bridge=${cand}` || !/^[A-Za-z0-9_-]{43}$/.test(cand)) return null; const host = hostOf(url.hostname); const want = await mkCap(secret, host); if (cand.length !== want.length) return null; let diff = 0; for (let i = 0; i < want.length; i++) diff |= cand.charCodeAt(i) ^ want.charCodeAt(i); return diff === 0 ? host : null; }
@@ -69,25 +73,25 @@ const mkWire = (ws, ms, signal, opt = CFG) => { const q = [], wait = []; let h =
   signal?.addEventListener('abort', onAbort, { once: true }); if (signal?.aborted) onAbort(); return api; };
 const mkPkt = mode => { let tail = nil;
   const push = (v) => { const b = u8(v); if (b.byteLength) tail = tail.byteLength ? cat(tail, b) : b; const pkts = []; let o = 0; for (;;) { const avail = tail.byteLength - o; let hLen; let pLen; if (mode === 0xef) { if (avail < 1) break; let words = tail[o] & 0x7f; if (words === 0x7f) { if (avail < 4) break; words = tail[o + 1] | (tail[o + 2] << 8) | (tail[o + 3] << 16); hLen = 4; } else hLen = 1; pLen = words * 4; } else { if (avail < 4) break; pLen = new DataView( tail.buffer, tail.byteOffset + o, 4, ).getUint32(0, true) & 0x7fffffff; hLen = 4; } if (!pLen || pLen > 8 * 1024 * 1024) throw Error(); const total = hLen + pLen; if (avail < total) break; pkts.push(tail.subarray(o, o + total)); o += total; } if (o) tail = o === tail.byteLength ? nil : tail.slice(o); if (tail.byteLength > 8 * 1024 * 1024 + 4) throw Error(); return pkts; }; const clear = () => { tail = nil; }; return { push, clear }; };
-const mkStream = ({ secret, emit, onClose, opt = CFG, log = () => {} }) => { let hdr = nil, cIn = null, cOut = null, kIn = null, kOut = null, peer = null, pkt = null; let init = false, closed = false, chain = Promise.resolve(); const ac = new AbortController(), uq = new Set();
+const mkStream = ({ secret, emit, onClose, opt = CFG, log = () => {}, stat = null }) => { let hdr = nil, cIn = null, cOut = null, kIn = null, kOut = null, peer = null, pkt = null; let init = false, closed = false, chain = Promise.resolve(); const ac = new AbortController(), uq = new Set();
   const push = (v) => { if (closed) return Promise.reject(Error()); const job = { bytes: u8(v) }; uq.add(job); chain = chain.then(async () => { if (closed) throw Error(); if (!job.bytes) return job.result; const jobs = [job]; let n = job.bytes.byteLength; for (const next of uq) { if (next === job) continue; if (n >= opt.upPack || n + next.bytes.byteLength > opt.upPack) break; n += next.bytes.byteLength; jobs.push(next); } const b = jobs.length === 1 ? job.bytes : cat(...jobs.map(x => x.bytes)); for (const item of jobs) { uq.delete(item); item.bytes = null; } const out = await feed(b); for (const item of jobs) item.result = out; return out; }); return chain; };
   const feed = async (b) => { if (closed) throw Error(); if (init && peer.closed) return false; if (!b.byteLength) return; if (!init) { const need = 64 - hdr.byteLength; if (b.byteLength < need) { hdr = cat(hdr, b); return; } hdr = cat(hdr, b.subarray(0, need)); await start(); const rest = b.subarray(need); if (rest.byteLength) return write(rest); return; } return write(b); };
-  const start = async () => { const raw = hdr; const cr = await cipher(raw, secret, false); const plain = await cr.crypt(raw); if (closed) return; const info = headOf(plain); const head = mkHead(info.mode, info.target, info.media); const [cw, out, kr] = await Promise.all([ cipher(raw, secret, true), wireHead(head), cipher(head, nil, true), ]); if (closed) return; let kws; try { kws = await dial({ target: info.target, media: info.media, signal: ac.signal, opt, log }); } catch (err) { log('dial_fail', { dc: info.target + 1, media: info.media }); throw err; } if (closed) { kws.close(); return; } peer = kws; cIn = cr; cOut = cw; kOut = out.cipher; kIn = kr; pkt = mkPkt(info.mode); await kws.write(out.wire); if (closed) return; hdr = nil; init = true; pump().catch(() => close()); };
-  const write = async (raw) => { if (closed || peer.closed) return false; const plain = await cIn.crypt(raw); if (closed || peer.closed) return false; const pkts = pkt.push(plain); for (let start = 0; start < pkts.length;) { let end = start + 1, n = pkts[start].byteLength; while (end < pkts.length && n + pkts[end].byteLength <= opt.upPack) { n += pkts[end++].byteLength; } const first = pkts[start]; const b = end === start + 1 ? first : new Uint8Array(first.buffer, first.byteOffset, n); if (closed || peer.closed) return false; const wire = await kOut.crypt(b); for (let o = 0; start < end; start++) { if (closed || peer.closed) return false; const n = pkts[start].byteLength; try { await peer.write(wire.subarray(o, o + n)); } catch (err) { if (closed || peer.closed) return false; throw err; } o += n; } } };
-  const pump = async () => { while (!closed) { const b = await peer.readPack(); if (closed) return; if (!b) { log('upstream_closed', {}); return close(); } const plain = await kIn.crypt(b); if (closed) return; const raw = await cOut.crypt(plain); if (closed) return; await emit(raw); } };
+  const start = async () => { const raw = hdr; const cr = await cipher(raw, secret, false); const plain = await cr.crypt(raw); if (closed) return; const info = headOf(plain); if (stat) { stat.dc = info.target + 1; stat.media = info.media; } const head = mkHead(info.mode, info.target, info.media); const [cw, out, kr] = await Promise.all([ cipher(raw, secret, true), wireHead(head), cipher(head, nil, true), ]); if (closed) return; let kws; try { kws = await dial({ target: info.target, media: info.media, signal: ac.signal, opt, log }); } catch (err) { log('dial_fail', { dc: info.target + 1, media: info.media }); throw err; } if (closed) { kws.close(); return; } peer = kws; cIn = cr; cOut = cw; kOut = out.cipher; kIn = kr; pkt = mkPkt(info.mode); await kws.write(out.wire); if (closed) return; hdr = nil; init = true; pump().catch(() => close()); };
+  const write = async (raw) => { if (closed || peer.closed) return false; const plain = await cIn.crypt(raw); if (closed || peer.closed) return false; const pkts = pkt.push(plain); for (let start = 0; start < pkts.length;) { let end = start + 1, n = pkts[start].byteLength; while (end < pkts.length && n + pkts[end].byteLength <= opt.upPack) { n += pkts[end++].byteLength; } const first = pkts[start]; const b = end === start + 1 ? first : new Uint8Array(first.buffer, first.byteOffset, n); if (closed || peer.closed) return false; const wire = await kOut.crypt(b); for (let o = 0; start < end; start++) { if (closed || peer.closed) return false; const n = pkts[start].byteLength; try { await peer.write(wire.subarray(o, o + n)); } catch (err) { if (closed || peer.closed) return false; throw err; } STATS.up += n; if (stat) stat.up += n; o += n; } } };
+  const pump = async () => { while (!closed) { const b = await peer.readPack(); if (closed) return; if (!b) { log('upstream_closed', {}); return close(); } const plain = await kIn.crypt(b); if (closed) return; const raw = await cOut.crypt(plain); if (closed) return; await emit(raw); STATS.dn += b.byteLength; if (stat) stat.dn += b.byteLength; } };
   const close = () => { if (closed) return; closed = true; ac.abort(); try { peer?.close(); } catch {} for (const job of uq) job.bytes = null; uq.clear(); hdr = nil; pkt?.clear(); cIn = cOut = kIn = kOut = peer = null; try { onClose(); } catch {} }; return { push, close }; };
-const mkSession = ({ secret, sid, onClose, lease, opt = CFG, log = () => {} }) => { let sock = null, closed = false, tx = Promise.resolve(), cur = null;
-  const attach = (ws) => { if (sock || closed) throw Error(); sock = ws; ws.accept({ allowHalfOpen: true }); ws.binaryType = 'arraybuffer'; log('lane_open', { sid }); ws.addEventListener('message', e => { if (closed) return; try { onData(e.data); } catch { close(1008); } }); ws.addEventListener('close', () => close()); ws.addEventListener('error', () => close()); };
+const mkSession = ({ secret, sid, onClose, lease, opt = CFG, log = () => {} }) => { let sock = null, closed = false, tx = Promise.resolve(), cur = null, live = null;
+  const attach = (ws) => { if (sock || closed) throw Error(); sock = ws; ws.accept({ allowHalfOpen: true }); ws.binaryType = 'arraybuffer'; live = { sid, since: Date.now(), up: 0, dn: 0, dc: 0, media: false }; STATS.live.add(live); log('lane_open', { sid }); ws.addEventListener('message', e => { if (closed) return; try { onData(e.data); } catch { close(1008); } }); ws.addEventListener('close', () => close()); ws.addEventListener('error', () => close()); };
   const onData = (v) => { if (closed) return; if (lease?.deleted) { return close(1000); } if (typeof v === 'string') throw Error(); const b = v instanceof Uint8Array ? v : new Uint8Array(v); if (!b.byteLength || b.byteLength > 2 * 1024 * 1024) { throw Error(); } for (const frame of frames(b)) { if (closed) return; const delta = check(frame); if (frame.sid !== sid) throw Error(); if (!cur && frame.type !== 1) throw Error(); if (frame.type !== 1 && cur?.closed) continue; if (frame.type === 1) open(); else if (frame.type === 2) write(frame.payload); else if (frame.type === 4) grant(delta); else if (frame.type === 3) end(false); else throw Error(); } };
   const send = (type, data = nil) => { const out = enc(type, sid, data); const st = type === 2 || type === 4 ? cur : null; tx = tx.then(() => { if (closed) throw Error(); if ((type === 2 || type === 4) && (!st || st.closed)) return; sock.send(out); }); return tx; };
-  const open = () => { if (closed) return; if (cur) throw Error(); const st = { in: 4 * 1024 * 1024, out: 4 * 1024 * 1024, wake: null, closed: false, proxy: null, pItems: 0, }; st.proxy = mkStream({ secret, opt, log, emit: b => emitDn(st, b), onClose: () => { if (!closed && !st.closed) end(true); }, }); cur = st; };
+  const open = () => { if (closed) return; if (cur) throw Error(); const st = { in: 4 * 1024 * 1024, out: 4 * 1024 * 1024, wake: null, closed: false, proxy: null, pItems: 0, }; st.proxy = mkStream({ secret, opt, log, stat: live, emit: b => emitDn(st, b), onClose: () => { if (!closed && !st.closed) end(true); }, }); cur = st; };
   const write = (data) => { if (closed || cur?.closed) return; const st = cur; if (!st || st.closed) throw Error(); const n = data.byteLength; if (n > st.in || inflight + n > opt.upInflight) { log('credit_exceeded', { sid, n, inflight }); throw Error(); } if (st.pItems >= 16384) { throw Error(); } st.in -= n; inflight += n; const done = () => { inflight -= n; }; st.pItems++; st.proxy.push(data).then(accepted => { done(); freeUp(st); if (closed || st.closed || accepted === false) return; st.in += n; const delta = new Uint8Array(4); new DataView(delta.buffer).setUint32(0, n); send(4, delta).catch(() => close()); }, () => { done(); freeUp(st); if (!closed && !st.closed) st.proxy.close(); }).catch(() => close()); };
   const freeUp = (st) => { if (st.closed) return; st.pItems--; };
   const emitDn = async (st, b) => { for (let o = 0; o < b.byteLength; ) { while (!closed && !st.closed && st.out === 0) { await new Promise(ok => { st.wake = ok; }); } if (closed || st.closed) throw Error(); const n = Math.min(64 * 1024, b.byteLength - o, st.out); st.out -= n; await send(2, b.subarray(o, o + n)); o += n; } };
   const grant = (n) => { if (closed || cur?.closed) return; const st = cur; if (!st || st.closed) throw Error(); st.out = Math.min(0xffffffff, st.out + n); wake(st); };
   const stop = (st) => { st.closed = true; st.pItems = 0; wake(st); st.proxy.close(); };
   const end = (notify) => { if (closed || cur?.closed) return; const st = cur; if (!st) throw Error(); stop(st); if (notify) send(3).then(() => close(), () => close()); else close(); };
-  const close = (code = 1000, reason = '') => { if (closed) return; closed = true; log('lane_close', { sid, code }); if (cur) stop(cur); cur = null; try { sock?.close(code, reason); } catch {} onClose?.(); onClose = null; }; return { attach, close }; };
+  const close = (code = 1000, reason = '') => { if (closed) return; closed = true; log('lane_close', { sid, code }); STATS.live.delete(live); live = null; if (cur) stop(cur); cur = null; try { sock?.close(code, reason); } catch {} onClose?.(); onClose = null; }; return { attach, close }; };
 function mkPage(host, boot, ttlMs) { const nonce = b64(rand(18));
   const body = `<script nonce="__NONCE__">
 (()=>{'use strict'; const origin=__ORIGIN__,boot=__BOOTSTRAP__,ttl=__SESS_TTL_MS__;
@@ -119,11 +123,182 @@ if(!init&&aNonce&&android&&typeof android.postMessage==='function'){ const aPort
 </script>`.replaceAll('__NONCE__', nonce).replace('__ORIGIN__', JSON.stringify(`https://${host}`))
     .replace('__BOOTSTRAP__', JSON.stringify(String(boot))).replace('__SESS_TTL_MS__', String(Math.max(90000, Number(ttlMs) || 300000)));
   const csp = [ "default-src 'none'", "base-uri 'none'", "child-src 'none'", `connect-src 'self' wss://${host}`, "font-src 'none'", "form-action 'none'", 'frame-ancestors http://127.0.0.1:*', "frame-src 'none'", "img-src 'none'", "manifest-src 'none'", "media-src 'none'", "object-src 'none'", `script-src 'nonce-${nonce}'`, "style-src 'none'", "worker-src 'none'", 'sandbox allow-same-origin allow-scripts', ].join('; '); return { body, csp }; }
+const panelPath = v => { const s = String(v || '').trim().replace(/^\/+|\/+$/g, '').toLowerCase(); return /^[a-z0-9][a-z0-9_-]{3,63}$/.test(s) ? s : ''; };
+const statsJson = () => { const now = Date.now(); return { ok: true, version: VERSION, since: STATS.since, last: STATS.last, active: { sessions: [...leases.values()].filter(v => v.active.size).length, lanes: STATS.live.size, inflight }, traffic: { up: STATS.up, dn: STATS.dn }, leases: leases.size, events: STATS.events, lanes: [...STATS.live].map(l => ({ sid: l.sid, dc: l.dc, media: l.media, up: l.up, dn: l.dn, ageMs: now - l.since })) }; };
+
+// One real MTProto handshake (req_pq_multi -> resPQ) from this instance to Telegram DC1, same dial/obfuscation path as the lanes.
+let lastTest = 0;
+async function selfTest({ opt = CFG }, deps = {}) {
+  if (Date.now() - lastTest < 3000) return { ok: null, error: 'too_fast' };
+  lastTest = Date.now(); const t0 = Date.now(); let out;
+  for (let attempt = 1; attempt <= 2; attempt++) { out = await handshake({ opt }, deps, t0); out.attempts = attempt; if (out.ok) break; }
+  return out;
+}
+async function handshake({ opt = CFG }, deps, t0) {
+  const ac = new AbortController(); let kws = null;
+  try {
+    const head = mkHead(0xef, 0, false);
+    // Same key derivation as the production lane: the Worker -> Telegram leg derives its keys from the fresh head alone
+    // (no proxy secret). The head and the first packet share one keystream, so keep encrypting with the same cipher.
+    const [cr, cd] = await Promise.all([cipher(head, nil, false), cipher(head, nil, true)]);
+    const wire = await cr.crypt(head); wire.set(head.subarray(0, 56));
+    kws = await (deps.dial || dial)({ target: 0, media: false, signal: ac.signal, opt, log: () => {} });
+    const nonce = rand(16), pkt = new Uint8Array(40), v = new DataView(pkt.buffer);
+    v.setBigUint64(8, (BigInt(Math.floor(Date.now() / 1000)) << 32n) | 0x40000003n, true);
+    v.setUint32(16, 20, true); v.setUint32(20, 0xbe7e8ef1, true); pkt.set(nonce, 24);
+    const timer = setTimeout(() => ac.abort(), 8000); let b;
+    try { await kws.write(wire); await kws.write(await cr.crypt(cat(new Uint8Array([10]), pkt))); b = await kws.readPack(); } finally { clearTimeout(timer); }
+    if (!b?.byteLength) return { ok: false, ms: Date.now() - t0, dc: 1, error: 'no_reply' };
+    const plain = new Uint8Array(await cd.crypt(b)), n = plain.byteLength ? (plain[0] & 0x7f) * 4 : 0;
+    const ok = plain.byteLength >= 1 + n && n >= 40 && new DataView(plain.buffer, plain.byteOffset + 21, 4).getUint32(0, true) === 0x05162463 && plain.subarray(25, 41).every((x, i) => x === nonce[i]);
+    return { ok, ms: Date.now() - t0, dc: 1, bytes: plain.byteLength };
+  } catch (err) { return { ok: false, ms: Date.now() - t0, dc: 1, error: String((err && err.message) || err).slice(0, 120) }; }
+  finally { try { kws?.close(); } catch {} }
+}
+
+// Account-wide numbers from the Cloudflare GraphQL analytics API (read-only token in CF_ANALYTICS_TOKEN).
+// The in-isolate counters above only see one of several isolates; this is the whole-site view.
+const acctCache = { at: 0, data: null };
+async function accountStats(cfg, deps = {}) {
+  if (!cfg?.token || !cfg.account || !cfg.script) return { ok: false, error: 'not_configured' };
+  const now = deps.now ? deps.now() : Date.now();
+  if (acctCache.data && now - acctCache.at < 20000) return acctCache.data;
+  const iso = t => new Date(t).toISOString().slice(0, 19) + 'Z';
+  const day = Math.floor((now + 28800000) / 86400000) * 86400000 - 28800000; // Beijing-time midnight
+  const query = `query($a:String!,$n:String!){viewer{accounts(filter:{accountTag:$a}){` +
+    `hour:workersInvocationsAdaptive(limit:10000,filter:{scriptName:$n,datetime_geq:"${iso(now - 3600000)}",datetime_leq:"${iso(now + 60000)}"}){sum{requests errors subrequests}dimensions{datetimeMinute status}}` +
+    `days:workersInvocationsAdaptive(limit:100,filter:{scriptName:$n,datetime_geq:"${iso(day - 86400000)}",datetime_leq:"${iso(now + 60000)}"}){sum{requests errors subrequests}dimensions{date}}}}}`;
+  try {
+    const res = await (deps.fetch || fetch)('https://api.cloudflare.com/client/v4/graphql', { method: 'POST', headers: { Authorization: `Bearer ${cfg.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ query, variables: { a: cfg.account, n: cfg.script } }), signal: AbortSignal.timeout(8000) });
+    const j = await res.json(), acc = j?.data?.viewer?.accounts?.[0];
+    if (j?.errors?.length || !acc) throw Error();
+    const sum = rows => rows.reduce((o, r) => { o.requests += r.sum.requests; o.errors += r.sum.errors; o.subrequests += r.sum.subrequests; return o; }, { requests: 0, errors: 0, subrequests: 0 });
+    const hour = acc.hour || [], byStatus = {}, perMin = new Map();
+    for (const r of hour) {
+      byStatus[r.dimensions.status] = (byStatus[r.dimensions.status] || 0) + r.sum.requests;
+      const ms = String(r.dimensions.datetimeMinute); const t = Date.parse(ms.endsWith('Z') ? ms : ms + 'Z'), b = perMin.get(t) || perMin.set(t, { t, requests: 0, errors: 0 }).get(t);
+      b.requests += r.sum.requests; b.errors += r.sum.errors;
+    }
+    const buckets = [], start = Math.floor(now / 300000) * 300000 - 55 * 60000; // 12 five-minute buckets ending at the current one
+    for (let t = start; t < start + 3600000; t += 300000) buckets.push({ t, requests: [...perMin.values()].filter(b => b.t >= t && b.t < t + 300000).reduce((s, b) => s + b.requests, 0), errors: [...perMin.values()].filter(b => b.t >= t && b.t < t + 300000).reduce((s, b) => s + b.errors, 0) });
+    const dateOf = t => new Date(t + 28800000).toISOString().slice(0, 10), pick = d => sum((acc.days || []).filter(r => r.dimensions.date === d));
+    const data = { ok: true, generatedAt: now, lastHour: { ...sum(hour), byStatus }, today: pick(dateOf(now)), yesterday: pick(dateOf(now - 86400000)), buckets };
+    acctCache.at = now; acctCache.data = data; return data;
+  } catch { return { ok: false, error: 'unavailable' }; }
+}
+
+async function panelRoute(req, cfg) {
+  const { pathname } = new URL(req.url), { method } = req, path = pathname.replace(/\/+$/, ''), base = `/${cfg.panel}`;
+  const hdr = { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY' };
+  const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { ...hdr, 'Content-Type': 'application/json; charset=utf-8' } });
+  if (path === `${base}/selftest` ? method !== 'POST' : method !== 'GET') return json({ ok: false, error: 'method' }, 405);
+  if (path === base) {
+    const nonce = b64(rand(18));
+    return new Response(mkPanel().replaceAll('__NONCE__', nonce), { headers: { ...hdr, 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` } });
+  }
+  if (path === `${base}/stats`) return json(statsJson());
+  if (path === `${base}/account`) return json(await accountStats(cfg.acct));
+  return json(await selfTest({ opt: cfg.opt }));
+}
+
+function mkPanel() {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TGProxy</title>
+<style nonce="__NONCE__">
+body{margin:0;background:#0b0e14;color:#d6dbe3;font:14px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}main{max-width:880px;margin:0 auto;padding:22px 16px 48px}
+h1{font-size:18px;margin:0}h2{font-size:14px;margin:24px 0 8px;color:#aab3c2}.ver{color:#5b6472;font-weight:400;font-size:12px;margin-left:8px}.sub{color:#8a93a3;font-size:12px;margin-top:4px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:16px}.card{background:#121721;border:1px solid #1f2735;border-radius:8px;padding:12px 14px}
+.cards.four{grid-template-columns:repeat(auto-fit,minmax(165px,1fr))}.card b{display:block;font-size:22px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.card small{color:#8a93a3}.ok{color:#3ecf8e}.bad{color:#ff6b6b}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}.scroll{overflow-x:auto}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #1f2735};white-space:nowrapth{color:#8a93a3;font-weight:500;font-size:12px}
+.empty{color:#5b6472}p{margin:6px 0}.hint{color:#8a93a3;font-size:12px}.chart{display:flex;align-items:flex-end;gap:6px;height:84px;margin:14px 0 2px}.chart .col{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;height:100%;min-width:0}.chart i{display:block;width:100%;min-height:2px;background:#2b6cf6;border-radius:3px 3px 0 0}.chart i.err{background:#ff6b6b}.chart small{color:#5b6472;font-size:10px}@media (max-width:520px){.chart small{font-size:9px}.chart .col:nth-child(even) small{visibility:hidden}}
+button{background:#2b6cf6;color:#fff;border:0;border-radius:6px;padding:8px 14px;font-size:14px;cursor:pointer}button:disabled{opacity:.6}
+pre{background:#121721;border:1px solid #1f2735;border-radius:8px;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;min-height:20px;font-size:12px;margin:8px 0 0}
+dl{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:0 20px;margin:0}dl div{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid #1f2735;padding:4px 0}dt{color:#8a93a3}dd{margin:0}
+footer{color:#5b6472;font-size:12px;margin-top:28px;border-top:1px solid #1f2735;padding-top:12px}
+</style></head><body><main>
+<h1>TGProxy 状态面板<span class="ver" id="ver"></span></h1><div class="sub" id="sub">加载中…</div>
+<div class="cards">
+<div class="card"><b id="st">–</b><small>本实例状态</small></div>
+<div class="card"><b id="se">–</b><small>活跃会话</small></div>
+<div class="card"><b id="la">–</b><small>活跃连接</small></div>
+<div class="card"><b id="tr">–</b><small>累计流量（上行 / 下行）</small></div>
+<div class="card"><b id="fl">–</b><small>等待发往 Telegram 的数据</small></div>
+<div class="card"><b id="rq">–</b><small>本实例处理过的请求</small></div>
+</div>
+<h2>当前连接</h2><div class="scroll"><table><thead><tr><th>编号</th><th>Telegram 机房</th><th>类型</th><th>上行</th><th>下行</th><th>已持续</th></tr></thead><tbody id="rows"></tbody></table></div><p class="empty" id="none">当前没有活动连接</p>
+<h2>线路自检</h2><p class="hint">从本实例向 Telegram 发起一次真实的握手请求，验证「Worker → Telegram」这一段是否通畅。打开页面时自动执行一次。</p><button id="test" type="button">重新自检</button><pre id="out">等待自检…</pre>
+<h2>全站统计</h2><p class="hint">来自 Cloudflare 的全站汇总，约延迟 1–2 分钟刷新。上面的「当前连接」和「累计流量」只统计单个运行实例，要看整体用量请看这一段。</p><div id="acct" class="hint">加载中…</div>
+<h2>事件计数</h2><p class="hint">单个运行实例内的事件次数，经常归零属于正常现象。</p><dl id="events"></dl>
+<footer><div>数据每 5 秒刷新一次，统计自本实例启动开始。</div><div>Cloudflare 在多个机房各有一个运行实例，这里显示的是回应你本次访问的那个实例，不是全站汇总；数字偏小或经常归零属于正常现象。</div></footer>
+</main>
+<script nonce="__NONCE__">
+(() => {
+  const base = location.pathname.replace(/[/]+$/, ''), $ = id => document.getElementById(id);
+  const kb = n => { if (!n) return '0 B'; const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + ' ' + u[i]; };
+  const dur = ms => { const s = Math.max(0, Math.floor(ms / 1000)); if (s < 60) return s + ' 秒'; if (s < 3600) return Math.floor(s / 60) + ' 分钟'; return Math.floor(s / 3600) + ' 小时 ' + Math.floor(s % 3600 / 60) + ' 分'; };
+  const ago = d => d ? dur(Date.now() - d) + '前' : '尚无';
+  const LABEL = { lane_open: '连接建立', lane_close: '连接关闭', dial: '拨号 Telegram 成功', dial_fail: '拨号 Telegram 失败', upstream_closed: 'Telegram 侧断开', credit_exceeded: '超出流量额度', session_create: '会话建立 / 续期', session_delete: '会话注销', session_denied: '鉴权被拒', http_101: '连接请求', http_200: 'HTTP 200', http_404: 'HTTP 404', http_409: 'HTTP 409', http_500: 'HTTP 500' };
+  const cell = (row, text) => { const td = document.createElement('td'); td.textContent = text; row.appendChild(td); };
+  async function load() {
+    try { render(await (await fetch(base + '/stats', { cache: 'no-store' })).json()); } catch (err) { $('st').textContent = '读取失败'; $('st').className = 'bad'; }
+  }
+  function render(d) {
+    if (!d.ok) throw Error();
+    $('ver').textContent = 'v' + d.version; $('sub').textContent = (d.since ? '本实例处理请求已持续 ' + dur(Date.now() - d.since) : '本实例刚启动，还没有代理流量') + ' · 最近活动 ' + ago(d.last);
+    $('st').textContent = '正常'; $('st').className = 'ok'; $('se').textContent = d.active.sessions; $('la').textContent = d.active.lanes;
+    $('tr').textContent = kb(d.traffic.up) + ' / ' + kb(d.traffic.dn); $('fl').textContent = kb(d.active.inflight);
+    const total = Object.entries(d.events).filter(([k]) => k.startsWith('http_')).reduce((s, [, n]) => s + n, 0); $('rq').textContent = total;
+    const rows = $('rows'); rows.textContent = '';
+    d.lanes.forEach((l, i) => { const tr = document.createElement('tr'); cell(tr, i + 1); cell(tr, l.dc ? 'DC' + l.dc : '识别中'); cell(tr, l.media ? '媒体' : '普通'); cell(tr, kb(l.up)); cell(tr, kb(l.dn)); cell(tr, dur(l.ageMs)); rows.appendChild(tr); });
+    $('none').textContent = d.active.lanes ? '' : '当前没有活动连接';
+    const dl = $('events'); dl.textContent = '';
+    for (const [k, v] of Object.entries(d.events).sort((a, b) => b[1] - a[1])) { if (k === 'http_101') continue; const box = document.createElement('div'); const dt = document.createElement('dt'); dt.textContent = LABEL[k] || k; const dd = document.createElement('dd'); dd.textContent = v; box.append(dt, dd); dl.appendChild(box); }
+  }
+  async function test() {
+    const b = $('test'), out = $('out'); b.disabled = true; out.className = ''; out.textContent = '测试中…';
+    try {
+      const r = await (await fetch(base + '/selftest', { method: 'POST' })).json();
+      out.className = r.ok ? 'ok' : 'bad';
+      out.textContent = r.ok ? '通：收到 Telegram 的握手应答（' + r.bytes + ' 字节），用时 ' + r.ms + ' ms。' : '不通：' + (r.error === 'too_fast' ? '刚测过，请几秒后再试' : (r.error === 'no_reply' ? '连接上了但 Telegram 没有应答' : (r.error || '未知错误'))) + '，用时 ' + r.ms + ' ms。';
+    } catch (err) { out.className = 'bad'; out.textContent = '不通：' + err.message; }
+    b.disabled = false;
+  }
+  const STATUS = { success: '正常完成', clientDisconnected: '客户端主动断开（正常）', responseStreamDisconnected: '连接在收尾时断开（正常）', loadShed: 'Cloudflare 繁忙，请求被拒绝', scriptThrewException: '脚本异常（需要排查）', canceled: '请求被取消（正常）' };
+  function card(text, label) { const c = document.createElement('div'); c.className = 'card'; const b = document.createElement('b'); b.textContent = text; const sm = document.createElement('small'); sm.textContent = label; c.append(b, sm); return c; }
+  function row(list, label, value) { const box = document.createElement('div'); const dt = document.createElement('dt'); dt.textContent = label; const dd = document.createElement('dd'); dd.textContent = value; box.append(dt, dd); list.appendChild(box); }
+  async function account() {
+    const box = $('acct');
+    try {
+      const d = await (await fetch(base + '/account', { cache: 'no-store' })).json();
+      if (!d.ok) { box.className = 'hint'; box.textContent = d.error === 'not_configured' ? '未配置统计令牌，读不到全站数据。' : '暂时读不到 Cloudflare 统计，稍后自动重试。'; return; }
+      box.className = ''; box.textContent = '';
+      const cards = document.createElement('div'); cards.className = 'cards four';
+      cards.append(card(d.lastHour.requests, '最近 60 分钟请求'), card(d.lastHour.errors, '其中出错'), card(d.lastHour.subrequests, '最近 60 分钟连向 Telegram'), card(d.today.requests, '今天请求（北京时间）'));
+      const chart = document.createElement('div'); chart.className = 'chart'; const peak = Math.max(1, ...d.buckets.map(x => x.requests));
+      for (const x of d.buckets) {
+        const col = document.createElement('div'); col.className = 'col';
+        col.title = new Date(x.t).toTimeString().slice(0, 5) + ' 起的 5 分钟：' + x.requests + ' 次请求' + (x.errors ? '，' + x.errors + ' 次出错' : '');
+        const bar = document.createElement('i'); bar.style.height = Math.round(x.requests / peak * 56) + 'px'; if (x.errors) bar.className = 'err';
+        const lb = document.createElement('small'); lb.textContent = new Date(x.t).toTimeString().slice(0, 5);
+        col.append(bar, lb); chart.appendChild(col);
+      }
+      const cap = document.createElement('p'); cap.className = 'hint'; cap.textContent = '每 5 分钟的请求数，最高的一格 ' + peak + ' 次（红色表示该时段有出错；鼠标停在上面可看具体数字）';
+      const dl = document.createElement('dl');
+      for (const [k, v] of Object.entries(d.lastHour.byStatus).sort((a, b) => b[1] - a[1])) row(dl, STATUS[k] || k, v);
+      box.append(cards, chart, cap, dl);
+    } catch (err) { box.className = 'hint'; box.textContent = '暂时读不到 Cloudflare 统计，稍后自动重试。'; }
+  }
+  $('test').addEventListener('click', test); load(); test(); setInterval(load, 5000); account(); setInterval(account, 20000);
+})();
+</script></body></html>`;
+}
+
 const route = async (req, env) => {
   const url = new URL(req.url), { pathname: path, origin } = url, { method, headers } = req; let cfg;
   try { cfg = mkCfg(env); } catch { return ['/', '/health', '/api/v1/session', '/api/v1/ws'].includes(path) ? reply(null, 500) : reply(); }
   if (path === '/' && (method === 'GET' || method === 'HEAD')) { let host = null; if (method === 'GET') { try { host = await bridge(url, cfg.secret); } catch {} } if (host) { const boot = await mkBoot(cfg.boot, cfg.opt.bootTtl); const page = mkPage(host, boot, cfg.opt.sessTtl * 1000); return new Response(page.body, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': page.csp, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'Permissions-Policy': [ 'accelerometer=()', 'autoplay=()', 'camera=()', 'clipboard-read=()', 'clipboard-write=()', 'display-capture=()', 'encrypted-media=()', 'fullscreen=()', 'geolocation=()', 'gyroscope=()', 'hid=()', 'idle-detection=()', 'magnetometer=()', 'microphone=()', 'midi=()', 'payment=()', 'picture-in-picture=()', 'publickey-credentials-create=()', 'publickey-credentials-get=()', 'screen-wake-lock=()', 'serial=()', 'usb=()', 'web-share=()', 'xr-spatial-tracking=()', ].join(', '), }, }); } return new Response(method === 'HEAD' ? null : '<!doctype html><meta charset="utf-8"><title>Connection</title>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' }, }); }
   if (path === '/health') { return new Response('{"ok":true}', { headers: { 'content-type': 'application/json; charset=utf-8' }, }); }
+  const clean = path.replace(/\/+$/, '') || '/';
+  if (cfg.panel && (clean === `/${cfg.panel}` || clean === `/${cfg.panel}/stats` || clean === `/${cfg.panel}/selftest` || clean === `/${cfg.panel}/account`)) return panelRoute(req, cfg);
   if (path === '/api/v1/session') { const auth = bearer(headers.get('Authorization')); if (method === 'DELETE') { if (!auth || !(await verify(auth, cfg.boot, 'session'))) { return reply(); } let lease = leases.get(auth); if (!lease) leases.set(auth, lease = mkLease(auth)); lease.deleted = true; cfg.log('session_delete', {}); return reply(null, 204); } if (method !== 'POST' || !auth || !binary(req)) { return reply(); } const renew = await verify(auth, cfg.boot, 'session', cfg.opt.sessTtl); if (!renew && !(await authBoot(auth, cfg.boot))) { cfg.log('session_denied', {}); return reply(); } try { const body = await readSmall(req, 1024); if (!body) { cfg.log('session_denied', { why: 'body' }); return reply(); } hello(body); const token = await mkSess(cfg.boot, cfg.opt.sessTtl); cfg.log('session_create', { renew }); return new Response(enc(0x11, 0), { status: 200, headers: { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Session-Token': token, 'X-Carrier-Mode': 'websocket-lanes', }, }); } catch { return reply(); } }
   if (path !== '/api/v1/ws' || method !== 'GET' || headers.get('Upgrade')?.toLowerCase() !== 'websocket' || (headers.has('Origin') && headers.get('Origin') !== origin)) { return reply(); }
   const offers = protos(req); const proto = offers.length === 1 ? offers[0] : null;
@@ -135,4 +310,4 @@ const route = async (req, env) => {
   const sess = mkSession({ secret: cfg.key, sid, lease, opt: cfg.opt, log: cfg.log, onClose: () => lease.active.delete(sid) }); const { 0: client, 1: server } = new WebSocketPair();
   try { sess.attach(server); } catch { sess.close(); return reply(null, 409); }
   return new Response(null, { status: 101, webSocket: client, headers: { 'Sec-WebSocket-Protocol': proto, 'Sec-WebSocket-Extensions': '', }, }); };
-export const _internals = { enc, getFrame, frames, check, headOf, mkHead, getKey, hostOf, mkCap, mkCtr, step, cipher, mkPkt, mkToken, mkBoot, mkSess, verify, hello, mkCfg, readSmall, mkPage, bridge, hosts, u8, cat, un64, mkWire };
+export const _internals = { enc, getFrame, frames, check, headOf, mkHead, getKey, hostOf, mkCap, mkCtr, step, cipher, mkPkt, mkToken, mkBoot, mkSess, verify, hello, mkCfg, readSmall, mkPage, bridge, hosts, u8, cat, un64, mkWire, panelPath, statsJson, selfTest, mkPanel, accountStats, acctCache };

@@ -19,6 +19,7 @@ Cloudflare Workers 的 Telegram Web/MTProto WebSocket 代理中继（KWS Lanes�
 7. **工程化**：`wrangler.toml.example`、GitHub Actions（CI + 手动部署）、vitest 单元测试（`npm test`）。
 8. **性能微优化**：分帧时复用 `DataView`，减少每帧的对象分配。
 9. **修复 `2b928d5` 引入的线上故障**：该提交误把 `new DataView(delta.buffer)` 写成了 `new DataView(delta)`。这种写法在 Node 和浏览器里合法，单测全部通过，但 Cloudflare 运行时的 `DataView` 只接受 `ArrayBuffer`，线上会在第一个上行包转发成功后抛出 `First argument to DataView constructor must be an ArrayBuffer` 并关闭该 lane，代理实际不可用。现已改回，并增加一条扫描源码的回归测试。**部署后请务必用真实客户端或端到端探针验证握手，单测通过不代表线上可用。**
+10. **可选的状态面板**：设置 `PANEL_PATH` 绑定后，访问该路径可查看本实例的活跃连接、累计流量、线路自检结果和全站请求统计；不设置时面板完全不存在（任何路径都是 404）。详见「状态面板（可选）」。
 
 未改动的设计取舍：会话租约（lease）仍是 isolate 本地状态，不使用 Durable Object。多 isolate 下 `DELETE /api/v1/session` 只保证断开落在同一 isolate 上的 lane。
 
@@ -45,6 +46,28 @@ npx wrangler deploy
 | `dial_fail` | `dc`、`media` | 所有 KWS 入口都拨不通 |
 | `upstream_closed` | | Telegram 侧主动断开 |
 | `credit_exceeded` | `sid`、`n`、`inflight` | 单 lane 信用或全局在途上限被突破 |
+
+### 状态面板（可选）
+
+面板路径由绑定 `PANEL_PATH` 决定，源码和本仓库都不包含真实路径。不设置该绑定时，面板相关的所有地址一律 404。
+
+| 绑定 | 类型 | 必需 | 用途 |
+| --- | --- | --- | --- |
+| `PANEL_PATH` | 明文 | 是 | 面板路径，例如设为 `xxxxx` 后访问 `/xxxxx`。4–64 个字符，以字母或数字开头，其余可用字母、数字、`-`、`_`，保存时转为小写 |
+| `CF_ANALYTICS_TOKEN` | Secret | 否 | Cloudflare API Token，权限只需 `Account Analytics Read`。设置后面板才有「全站统计」 |
+| `CF_ACCOUNT_ID` | 明文 | 否 | Account ID，与上一项配套 |
+| `PANEL_SCRIPT` | 明文 | 否 | Worker 名称，统计查询按它过滤，与上一项配套 |
+
+路径下的几个地址：
+
+- `GET <面板路径>`：页面本身。响应带 CSP（脚本使用一次性 nonce）、`no-store`、禁止被嵌入框架、`noindex`。
+- `GET <面板路径>/stats`：当前运行实例的计数。Cloudflare 在多个机房各有一个运行实例，这里只是回应本次访问的那一个，数值偏小或归零属于正常现象。
+- `POST <面板路径>/selftest`：从本实例向 Telegram 发起一次真实的 `req_pq_multi` 握手，验证「Worker → Telegram」是否通畅。两次调用至少间隔 3 秒，只接受 POST。
+- `GET <面板路径>/account`：Cloudflare 的全站统计，约延迟 1–2 分钟，结果缓存 20 秒。
+
+统计用的 Token 只能读分析数据，用它读取或修改 Worker 代码、配置的请求都会被 Cloudflare 拒绝。请使用难以猜到的路径，知道路径的任何人都能看到这些统计数字。
+
+**改页面脚本后请用真实浏览器打开一次。** 单测在 Node 里只执行页面函数，不会解析页面内嵌的脚本。页面源码写在一段模板字符串里，其中的反斜杠会被吞掉，例如正则 `/\/+$/` 到了浏览器就变成 `/ /+$/`，整段脚本随之语法错误，页面只剩「加载中…」，而所有接口测试仍然全部通过。仓库里有一条测试会把内嵌脚本交给 `new Function` 解析，但布局、柱子高度这类问题仍只有截图能发现。
 
 ## 部署后验证（必做）
 

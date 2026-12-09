@@ -183,7 +183,7 @@ describe('HTTP routes', () => {
     const csp = res.headers.get('Content-Security-Policy');
     expect(csp).toMatch(/script-src 'nonce-[A-Za-z0-9_-]{24}'/);
     const html = await res.text();
-    expect(html).not.toContain('__');
+    expect(html.replaceAll(html.match(/nonce="([^"]+)"/)[1], '')).not.toContain('__'); // the random nonce may itself contain '__'
     const script = html.match(/<script nonce="([^"]+)">([\s\S]*?)<\/script>/);
     expect(script[1].length).toBe(24);
     expect(() => new Function(script[2])).not.toThrow();
